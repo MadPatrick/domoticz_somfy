@@ -37,7 +37,7 @@ When upgrading to version 3.x, it is required to first remove all devices attach
 As of version 4.x the plugin supports local access to the Somfy box for both Tahoma and Connexoon. Additional installation steps mentioned below.
 
 ### Version 5.x
-The current plugin version is **5.5.3**. Version 5.x includes:
+The current plugin version is **5.5.4**. Version 5.x includes:
 
 - **Extended device support**  
   - Full venetian blinds: separate units for up/down and orientation.  
@@ -158,26 +158,42 @@ Add the hardware to your Domoticz system and fill in the required fields
 | Connection | **Web** – via Somfy web server; **Local PIN** – direct connection using Gateway PIN (DNS required); **Local IP** – direct connection using IP address (no DNS required) |
 | Gateway PIN | Gateway PIN of your Somfy box (e.g. `1234-1234-1234`). Used in local modes to generate/activate the local API token. |
 | Local IP Address | Only for **Local IP** mode: IP address of your Somfy box (e.g. `192.168.1.100`). Leave empty for Web or Local PIN mode. |
-| Reset token | `False` by default; set `True` if token errors occur. The reset runs once; set it back to `False` afterwards (setting it to `True` again later starts a new reset) |
+| Reset token | `False` by default; set `True` if token errors occur. The reset runs once and removes the older tokens this plugin created (label "Domoticz token") from your Somfy account; tokens of other apps are kept. Set it back to `False` afterwards (setting it to `True` again later starts a new reset) |
 | Portnumber | Default `8443` |
 | Create 'my' devices | `No` by default; `Yes` adds a push button per screen that moves it to its stored 'my' position (only for screens that support it). Existing screens get the button on the next start; units that already exist are never duplicated. |
 | Debug logging | `Off` by default; `On` for verbose logs |
 
 
 🔧 After saving the configuration, devices are automatically created in **Devices**.
+Devices you add to the Somfy box later are created automatically at the next poll. A device you deleted in Domoticz is not created again until the plugin restarts (Setup > Hardware > Update).
+
+If the box or the Somfy cloud cannot be reached when the plugin starts (for example after a power cut, when the box starts later than Domoticz), the plugin keeps running and retries the connection, first after 1 minute and then with longer intervals up to 15 minutes. Only wrong credentials or a missing Gateway PIN/IP stop the plugin until you change the settings.
 
 > 💡 A **Somfy Connection Status** device is automatically created. It shows the connection type, gateway model, firmware version, and token info. When the box is unreachable it displays the error reason.
 
 ## 🧾 config.txt (Advanced configuration)
 
 The plugin supports an optional `config.txt` file for advanced configuration.  
-This allows you to change settings **without restarting Domoticz**.
+This allows you to change settings **without restarting Domoticz**. Without a `config.txt` the defaults from the table below are used.
 
 📁 **Location:**
 ```
 domoticz/plugins/domoticz_somfy/config.txt
 ```
-Remove the # for the setting you want to use in config.txt
+To start, copy the example that comes with the plugin and change the values you need:
+```bash
+cp config.txt.example config.txt
+```
+`config.txt` itself is not part of the repository, so `git pull` never overwrites your settings.
+
+> **Upgrading from 5.5.3 or older:** `config.txt` used to be part of the repository. If you changed it, save a copy before updating, and put it back afterwards:
+> ```bash
+> cp config.txt ~/somfy-config.txt
+> git checkout -- config.txt
+> git pull
+> cp ~/somfy-config.txt config.txt
+> ```
+> If you never changed it, `git pull` removes it and the plugin uses the same values as defaults.
 
 🔄 **Reloading config.txt**
 
@@ -185,7 +201,6 @@ The plugin loads `config.txt` at startup and reloads it after the calendar day c
 No Domoticz restart is required, but runtime changes can take until the next daily reload.
 Invalid or missing values fall back to default settings.
 
-📌 Values from config.txt will override UI settings when defined.
 
 ```
 # ---- IP AND PORT OF DOMOTICZ. DON'T FORGET TO ENABLE ACCESS FOR LOCAL NETWORK ----

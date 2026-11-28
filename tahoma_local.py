@@ -1,5 +1,4 @@
 import requests
-import logging
 import exceptions
 import datetime
 import utils
@@ -8,15 +7,6 @@ import DomoticzEx as Domoticz
 import warnings
 import urllib3
 from contextlib import contextmanager
-
-
-def _masked_headers(headers):
-    """Return response/request headers with authentication data redacted."""
-    masked = dict(headers)
-    for key in list(masked):
-        if key.lower() in ("authorization", "cookie", "set-cookie"):
-            masked[key] = "***"
-    return masked
 
 
 @contextmanager
@@ -36,7 +26,7 @@ class TahomaWebApi:
     headers_json = {"Content-Type": "application/json"}
     headers_with_token = {"Content-Type": "application/json"}
     login_url = "/enduser-mobile-web/enduserAPI/login"
-    timeout = 10
+    timeout = utils.REQUEST_TIMEOUT
     __expiry_date = datetime.datetime.now()
     logged_in_expiry_days = 6
     cookie = None
@@ -45,7 +35,7 @@ class TahomaWebApi:
 
     @property
     def logged_in(self):
-        logging.debug("checking logged in status: self.__logged_in = "+str(self.__logged_in)+" and self.__expiry_date >= datetime.datetime.now() = " + str(self.__expiry_date >= datetime.datetime.now()))
+        utils.debug("checking logged in status: self.__logged_in = "+str(self.__logged_in)+" and self.__expiry_date >= datetime.datetime.now() = " + str(self.__expiry_date >= datetime.datetime.now()))
         if self.__logged_in and (self.__expiry_date >= datetime.datetime.now()):
             return True
         else:
@@ -56,67 +46,67 @@ class TahomaWebApi:
         try:
             response = requests.post(self.base_url_web + self.login_url, headers=self.headers_url, data=data, timeout=self.timeout)
         except requests.exceptions.RequestException as exp:
-            logging.error("Login request failed: " + str(exp))
+            utils.debug("Login request failed: " + str(exp))
             raise exceptions.LoginFailure("Network error during login: " + str(exp)) from exp
 
         Data = utils.response_json(response, "login")
-        logging.debug("Login response: status_code: '"+str(response.status_code)+"' response body: '"+str(Data)+"'")
+        utils.debug("Login response: status_code: '"+str(response.status_code)+"' response body: '"+str(Data)+"'")
 
         if response.status_code == 200:
             self.__logged_in = True
             self.__expiry_date = datetime.datetime.now() + datetime.timedelta(days=self.logged_in_expiry_days)
-            logging.info("Tahoma authentication succeeded, login valid until " + self.__expiry_date.strftime("%Y-%m-%d %H:%M:%S"))
+            utils.debug("Tahoma authentication succeeded, login valid until " + self.__expiry_date.strftime("%Y-%m-%d %H:%M:%S"))
             self.cookie = response.cookies
-            logging.debug(
+            utils.debug(
                 "login: cookie present = %s, headers = %s",
                 bool(response.cookies),
-                _masked_headers(response.headers),
+                utils.masked_headers(response.headers),
             )
 
         elif ((response.status_code == 401) or (response.status_code == 400)):
-            strData = Data["error"]
+            strData = str(Data.get("error", "")) if isinstance(Data, dict) else ""
             self.__logged_in = False
             self.cookie = None
 
             if ("Too many" in strData):
-                logging.error("Too many connections, must wait")
+                utils.debug("Too many connections, must wait")
                 raise exceptions.LoginFailure("Too many connections, must wait")
             elif ("Bad credentials" in strData):
-                logging.error("login failed: Bad credentials, please update credentials and restart plugin")
+                utils.debug("login failed: Bad credentials, please update credentials and restart plugin")
                 raise exceptions.LoginFailure("Bad credentials, please update credentials and restart plugin")
             else:
-                logging.error("login failed, unhandled reason: "+strData)
+                utils.debug("login failed, unhandled reason: "+strData)
                 raise exceptions.LoginFailure("login failed, unhandled reason: "+strData)
 
         else:
             self.__logged_in = False
             self.cookie = None
-            logging.error("login failed with unexpected status code: " + str(response.status_code))
+            utils.debug("login failed with unexpected status code: " + str(response.status_code))
             raise exceptions.LoginFailure("Login failed with unexpected status code: " + str(response.status_code))
 
         return self.__logged_in
 
     def generate_token(self, pin):
         url_gen = "/enduser-mobile-web/enduserAPI/config/"+pin+"/local/tokens/generate"
-        logging.debug("generate token: requesting a new local API token")
-        logging.debug("generate token: cookie present = '" + str(bool(self.cookie)) + "'")
+        utils.debug("generate token: requesting a new local API token")
+        utils.debug("generate token: cookie present = '" + str(bool(self.cookie)) + "'")
         response = requests.get(self.base_url_web + url_gen, headers=self.headers_json, cookies=self.cookie, timeout=self.timeout)
-        logging.debug("generate token: response = '" + str(response) + "'")
+        utils.debug("generate token: response = '" + str(response) + "'")
         
         if response.status_code == 200:
             data = utils.response_json(response, "generate token")
             self.__token = data['token']
             self.headers_with_token["Authorization"] = "Bearer " + str(self.__token)
-            logging.debug("succeeded to generate a local API token")
+            utils.debug("succeeded to generate a local API token")
             return data
         elif ((response.status_code == 401) or (response.status_code == 400)):
             self.__logged_in = False
             self.cookie = None
-            logging.debug("generate token failed: status = '" + str(response.status_code) + "'")
-            logging.error("failed to generate token")
+            utils.debug("generate token failed: status = '" + str(response.status_code) + "'")
+            utils.debug("failed to generate token")
             raise exceptions.LoginFailure("failed to generate token")
         else:
-            logging.error(f"generate token: unexpected status code {response.status_code}")
+            utils.debug(f"generate token: unexpected status code {response.status_code}")
             raise exceptions.TahomaException(f"Failed to generate token: unexpected status {response.status_code}")
 
     @property
@@ -128,54 +118,42 @@ class TahomaWebApi:
         """setter to allow external update of token"""
         self.__token = t
         self.headers_with_token["Authorization"] = "Bearer " + str(self.__token)
-        logging.debug("headers_with_token updated with new token")
+        utils.debug("headers_with_token updated with new token")
 
     def activate_token(self, pin, token):
         url_act = "/enduser-mobile-web/enduserAPI/config/"+pin+"/local/tokens"
         data_act = {"label": "Domoticz token", "token": token, "scope": "devmode"}
         response = requests.post(self.base_url_web + url_act, headers=self.headers_json, json=data_act, cookies=self.cookie, timeout=self.timeout)
         data = utils.response_json(response, "activate token")
-        logging.debug("activate_token: response status: " + str(response.status_code))
+        utils.debug("activate_token: response status: " + str(response.status_code))
 
         if response.status_code == 200:
-            logging.debug("succeeded to activate the local API token")
-            return data
+            utils.debug("succeeded to activate the local API token")
+            return data if isinstance(data, dict) else {}
         elif ((response.status_code == 401) or (response.status_code == 400)):
             self.__logged_in = False
             self.cookie = None
-            logging.error("failed to activate token")
+            utils.debug("failed to activate token")
             raise exceptions.LoginFailure("failed to activate token")
         else:
-            logging.error(f"activate token: unexpected status code {response.status_code}")
+            utils.debug(f"activate token: unexpected status code {response.status_code}")
             raise exceptions.TahomaException(f"Failed to activate token: unexpected status {response.status_code}")
 
     def get_tokens(self, pin):
-        url_act = "/enduser-mobile-web/enduserAPI/config/"+pin+"/local/tokens/devmode"
-        response = requests.get(self.base_url_web + url_act, headers=self.headers_json, cookies=self.cookie, timeout=self.timeout)
+        """Metadata (label, uuid, gatewayCreationTime) of the local API tokens."""
+        url = "/enduser-mobile-web/enduserAPI/config/" + pin + "/local/tokens/devmode"
+        response = requests.get(self.base_url_web + url, headers=self.headers_json, cookies=self.cookie, timeout=self.timeout)
+        if response.status_code != 200:
+            utils.handle_response(response, "get tokens")
         data = utils.response_json(response, "get tokens")
+        return data if isinstance(data, list) else []
 
-        if response.status_code == 200:
-            logging.debug("succeeded to get token metadata")
-        elif ((response.status_code == 401) or (response.status_code == 400)):
-            self.__logged_in = False
-            self.cookie = None
-            logging.error("failed to get tokens")
-            raise exceptions.LoginFailure("failed to get tokens")
-        return data
+    def delete_token(self, pin, uuid):
+        url = "/enduser-mobile-web/enduserAPI/config/" + pin + "/local/tokens/" + str(uuid)
+        response = requests.delete(self.base_url_web + url, headers=self.headers_json, cookies=self.cookie, timeout=self.timeout)
+        if response.status_code != 200:
+            utils.handle_response(response, "delete token")
 
-    def delete_tokens(self, pin, uuid):
-        url_del = "/enduser-mobile-web/enduserAPI/config/"+pin+"/local/tokens/"+str(uuid)
-        response = requests.delete(self.base_url_web + url_del, headers=self.headers_json, cookies=self.cookie, timeout=self.timeout)
-        data = utils.response_json(response, "delete token")
-
-        if response.status_code == 200:
-            logging.debug("succeeded to delete the local API token")
-        elif ((response.status_code == 401) or (response.status_code == 400)):
-            self.__logged_in = False
-            self.cookie = None
-            logging.error("failed to delete token")
-            raise exceptions.LoginFailure("failed to delete tokens")
-        return data
 
 class SomfyBox(TahomaWebApi):
     def __init__(self, pin=None, port=8443, ip=None, verify=False):
@@ -189,7 +167,7 @@ class SomfyBox(TahomaWebApi):
         # certificate by default); a path string points at a CA bundle to
         # verify the hub's certificate against instead.
         self.verify = verify
-        logging.debug("SomfyBox initialised")
+        utils.debug("SomfyBox initialised")
         Domoticz.Log("TaHoma LOCAL client loaded")
 
     #setup endpoints
@@ -197,18 +175,18 @@ class SomfyBox(TahomaWebApi):
         if self.token is None or self.token == "0":
             raise exceptions.TahomaException("No token has been provided")
         with _suppress_insecure_warning():
-            response = requests.get(self.base_url_local + "/setup/gateways", headers=self.headers_with_token, verify=self.verify, timeout=10)
-        logging.debug(response)
+            response = requests.get(self.base_url_local + "/setup/gateways", headers=self.headers_with_token, verify=self.verify, timeout=self.timeout)
+        utils.debug(response)
         if response.status_code == 200:
             data = utils.response_json(response, "get gateways")
-            logging.debug("succeeded to get local API gateway information")
+            utils.debug("succeeded to get local API gateway information")
         else:
             utils.handle_response(response, "get gateways")
             data = {}
         return data
 
     def get_devices(self):
-        logging.debug("start get devices")
+        utils.debug("start get devices")
 
         if self.token is None or self.token == "0":
             raise exceptions.TahomaException("No token has been provided")
@@ -219,7 +197,7 @@ class SomfyBox(TahomaWebApi):
                     self.base_url_local + "/setup/devices",
                     headers=self.headers_with_token,
                     verify=self.verify,
-                    timeout=10
+                    timeout=self.timeout
                 )
         except requests.exceptions.RequestException as exp:
             raise exceptions.TahomaException(
@@ -228,13 +206,13 @@ class SomfyBox(TahomaWebApi):
 
         if response.status_code == 200:
             data = utils.response_json(response, "get devices")
-            logging.debug(
+            utils.debug(
                 "get device response: status '" +
                 str(response.status_code) +
                 "' response body: '" +
                 str(data) + "'"
             )
-            logging.debug(
+            utils.debug(
                 "succeeded to get local API devices: " +
                 str(data)
             )
@@ -251,18 +229,17 @@ class SomfyBox(TahomaWebApi):
     def send_command(self, json_data):
         if self.token is None or self.token == "0":
             raise exceptions.TahomaException("No token has been provided")
-        logging.info("Sending command to local api")
-        logging.debug("onCommand: data '"+str(json_data)+"'")
+        utils.debug("Sending command to local api")
+        utils.debug("onCommand: data '"+str(json_data)+"'")
         try:
             with _suppress_insecure_warning():
                 response = requests.post(self.base_url_local + "/exec/apply", headers=self.headers_with_token, json=json_data, verify=self.verify, timeout=self.timeout)
         except requests.exceptions.RequestException as exp:
-            logging.error("Send command returns RequestException: " + str(exp))
+            utils.debug("Send command returns RequestException: " + str(exp))
             raise exceptions.TahomaException("Network error while sending command: " + str(exp)) from exp
         if response.status_code != 200:
             utils.handle_response(response, "send command")
         data = utils.response_json(response, "send command")
-        logging.debug("command response: status '" + str(response.status_code) + "' response body: '"+str(data)+"'")
-        logging.debug("succeeded to post command: " + str(data))
-        self.execId = data['execId']
+        utils.debug("command response: status '" + str(response.status_code) + "' response body: '"+str(data)+"'")
+        utils.debug("succeeded to post command: " + str(data))
         return data

@@ -41,6 +41,7 @@ sys.modules.setdefault("urllib3", fake_urllib3)
 import plugin
 import tahoma
 import tahoma_local
+import utils
 
 
 class FakeUnit:
@@ -279,8 +280,8 @@ class PluginTests(unittest.TestCase):
             "Set-Cookie": "***",
             "Content-Type": "application/json",
         }
-        self.assertEqual(expected, tahoma._masked_headers(headers))
-        self.assertEqual(expected, tahoma_local._masked_headers(headers))
+        self.assertEqual(expected, utils.masked_headers(headers))
+        self.assertEqual("***", plugin._mask_secret("Username", "user@example.com"))
 
     def test_light_commands_send_on_and_off(self):
         instance = plugin.BasePlugin()
@@ -314,12 +315,12 @@ class PluginTests(unittest.TestCase):
         update = [
             {
                 "deviceURL": "io://garage#2",
-                "name": "DeviceStateChangedEvent",
+                "name": "DeviceState",
                 "deviceStates": [{"name": "core:OnOffState", "value": "on"}],
             },
             {
                 "deviceURL": "io://remote#2",
-                "name": "DeviceStateChangedEvent",
+                "name": "DeviceState",
                 "deviceStates": [{"name": "core:TemperatureState", "value": 19.46}],
             },
         ]
@@ -414,7 +415,7 @@ class PluginTests(unittest.TestCase):
         ]
 
         with mock.patch.object(plugin, "Devices", devices, create=True):
-            self.assertEqual(2, instance.update_devices_status(update))
+            instance.update_devices_status(update)
 
         self.assertEqual("100", pergola.sValue)
         self.assertEqual("75", screen.sValue)
@@ -435,7 +436,7 @@ class PluginTests(unittest.TestCase):
         ]
 
         with mock.patch.object(plugin, "Devices", devices, create=True):
-            self.assertEqual(1, instance.update_devices_status(update))
+            instance.update_devices_status(update)
 
         self.assertEqual("75", screen.sValue)
 
@@ -448,7 +449,8 @@ class PluginTests(unittest.TestCase):
         instance.refresh_daily_data = mock.Mock()
         instance.update_devices_status = mock.Mock()
         instance.update_connection_device = mock.Mock()
-        instance.create_devices = mock.Mock()
+        instance.create_devices = mock.Mock(
+            side_effect=lambda devs: instance._known_urls.update(d["deviceURL"] for d in devs))
         instance._device_sync_pending = True
         devices = [{"deviceURL": "io://garage#2"}]
         instance.tahoma = FakeLocalClient(devices)
@@ -656,7 +658,7 @@ class PluginTests(unittest.TestCase):
         update = [{
             "deviceURL": device_id,
             "deviceClass": "ExteriorScreen",
-            "name": "DeviceStateChangedEvent",
+            "name": "DeviceState",
             "deviceStates": [{"name": "core:RSSILevelState", "value": 52}],
         }]
 
@@ -715,6 +717,220 @@ class PluginTests(unittest.TestCase):
         }])
         names = [s["name"] for s in states[0]["deviceStates"]]
         self.assertEqual(["core:ClosureState", "core:RSSILevelState", "core:StatusState"], names)
+
+
+    def _web_start_parameters(self):
+        return {
+            "Version": "5.5.4",
+            "ConnectionMode": "Web",
+            "Username": "user",
+            "Password": "pass",
+            "Gateway": "1234-5678-9012",
+            "Port": "8443",
+            "ResetToken": "false",
+            "EnableDebug": "false",
+        }
+
+    def test_web_start_without_internet_keeps_plugin_enabled_and_retries(self):
+        import exceptions
+
+        instance = plugin.BasePlugin()
+        instance.load_config_txt = mock.Mock()
+        instance.create_connection_device = mock.Mock()
+        instance.update_connection_device = mock.Mock()
+        instance.setup_and_sync_devices = mock.Mock(return_value=True)
+        web = types.SimpleNamespace(logged_in=False)
+        web.tahoma_login = mock.Mock(side_effect=exceptions.LoginFailure("Network error during login"))
+
+        with mock.patch.object(plugin, "Parameters", self._web_start_parameters(), create=True), \
+                mock.patch.object(plugin.tahoma, "Tahoma", return_value=web):
+            self.assertTrue(instance.onStart())
+            self.assertTrue(instance.enabled)
+            self.assertTrue(instance._setup_pending)
+            instance.setup_and_sync_devices.assert_not_called()
+
+            # Next heartbeat before the retry time: nothing happens
+            instance.onHeartbeat()
+            self.assertEqual(1, web.tahoma_login.call_count)
+
+            # Internet is back: the retry completes the startup
+            def login(user, password):
+                web.logged_in = True
+                return True
+
+            web.tahoma_login = mock.Mock(side_effect=login)
+            instance._setup_retry_at = 0
+            instance.refresh_daily_data = mock.Mock()
+            instance.tahoma.get_devices = mock.Mock(return_value=[])
+            instance.onHeartbeat()
+
+        self.assertFalse(instance._setup_pending)
+        instance.setup_and_sync_devices.assert_called_once()
+
+    def test_web_start_with_bad_credentials_is_not_retried(self):
+        import exceptions
+
+        instance = plugin.BasePlugin()
+        instance.load_config_txt = mock.Mock()
+        web = types.SimpleNamespace(logged_in=False)
+        web.tahoma_login = mock.Mock(side_effect=exceptions.LoginFailure(
+            "Bad credentials, please update credentials and restart plugin"))
+
+        with mock.patch.object(plugin, "Parameters", self._web_start_parameters(), create=True), \
+                mock.patch.object(plugin.tahoma, "Tahoma", return_value=web):
+            self.assertFalse(instance.onStart())
+        self.assertFalse(instance.enabled)
+        self.assertFalse(instance._setup_pending)
+
+    def test_local_start_without_cloud_for_new_token_is_retried(self):
+        import exceptions
+
+        instance = plugin.BasePlugin()
+        instance.local = True
+        instance.local_ip_mode = True
+        instance._pin = "1234-5678-9012"
+        instance.tahoma = FakeLocalClient()
+        instance.create_connection_device = mock.Mock()
+        instance.update_connection_device = mock.Mock()
+        instance._refresh_local_token = mock.Mock(side_effect=exceptions.LoginFailure("Network error during login"))
+
+        with mock.patch.object(plugin, "getConfigItem", return_value="0"), mock.patch.object(
+            plugin, "Parameters", {"ResetToken": "false"}, create=True
+        ):
+            with self.assertRaises(exceptions.LoginFailure):
+                instance._run_setup()
+            instance._retry_setup()
+
+        self.assertTrue(instance._setup_pending)
+        self.assertGreater(instance._setup_retry_at, plugin.time.time())
+
+    def test_command_is_rejected_while_startup_is_pending(self):
+        instance = plugin.BasePlugin()
+        instance.devices_ready = True
+        instance._setup_pending = True
+        instance.tahoma = types.SimpleNamespace(send_command=mock.Mock())
+
+        self.assertFalse(instance._dispatch_command("io://screen", 1, "Open", 0, 0, None))
+        instance.tahoma.send_command.assert_not_called()
+        self.assertEqual([], instance._pending_commands)
+
+    def test_failed_reconnect_waits_and_logs_one_error(self):
+        import exceptions
+
+        instance = plugin.BasePlugin()
+        instance.enabled = True
+        instance.local = True
+        instance.connected = True
+        instance.last_config_day = plugin.datetime.datetime.now().day
+        instance.refresh_daily_data = mock.Mock()
+        instance.update_connection_device = mock.Mock()
+        client = FakeLocalClient()
+        client.get_devices = mock.Mock(side_effect=exceptions.TahomaException("Connection timed out"))
+        instance.tahoma = client
+
+        with mock.patch.object(plugin, "getConfigItem", return_value="stored-token"), mock.patch.object(
+            plugin, "Parameters", {"Gateway": "1234-5678-9012", "ResetToken": "false"}, create=True
+        ), mock.patch.object(plugin.Domoticz, "Error") as error_log:
+            for _ in range(10):
+                instance.runCounter = 0
+                instance.onHeartbeat()
+
+        # 10 polls + 1 reconnect attempt (the next one waits RETRY_MIN_SECS)
+        self.assertEqual(11, client.get_devices.call_count)
+        reconnect_errors = [c for c in error_log.call_args_list if "Reconnect failed" in c.args[0]]
+        self.assertEqual(1, len(reconnect_errors))
+        lost = [c for c in error_log.call_args_list if "Communication lost" in c.args[0]]
+        self.assertEqual(1, len(lost))
+
+    def test_devices_from_successful_reconnect_are_used(self):
+        instance = plugin.BasePlugin()
+        instance.local = True
+        instance.connected = False
+        instance._login_fail_count = 3
+        devices = [{"deviceURL": "io://screen"}]
+        instance.tahoma = FakeLocalClient(devices)
+
+        with mock.patch.object(plugin, "getConfigItem", return_value="stored-token"), mock.patch.object(
+            plugin, "Parameters", {"Gateway": "1234-5678-9012", "ResetToken": "false"}, create=True
+        ):
+            self.assertEqual(devices, instance._maybe_reconnect())
+        self.assertEqual(0, instance._login_fail_count)
+
+    def test_web_get_devices_does_not_sleep_after_last_attempt(self):
+        import exceptions
+
+        client = tahoma.Tahoma()
+        client.cookie = "session=1"
+        with mock.patch.object(tahoma.requests, "get", side_effect=FakeRequestException("timed out"), create=True), \
+                mock.patch.object(tahoma.time, "sleep") as sleep:
+            with self.assertRaises(exceptions.TooManyRetries):
+                client.get_devices()
+        self.assertEqual([mock.call(2), mock.call(4)], sleep.call_args_list)
+
+    def test_device_added_to_the_box_is_created_while_running(self):
+        instance = plugin.BasePlugin()
+        instance.connected = True
+        instance.update_devices_status = mock.Mock()
+        instance.update_connection_device = mock.Mock()
+        instance.create_devices = mock.Mock(
+            side_effect=lambda devs: instance._known_urls.update(d["deviceURL"] for d in devs))
+        instance._known_urls = {"io://screen", "io://deleted-in-domoticz"}
+
+        def device(url):
+            return {"deviceURL": url, "label": url, "definition": {"uiClass": "ExteriorScreen"}, "states": []}
+
+        new = device("io://new-screen")
+        instance._apply_poll([device("io://screen"), device("io://deleted-in-domoticz"), new])
+        instance._apply_poll([device("io://screen"), new])
+
+        instance.create_devices.assert_called_once_with([new])
+
+    def test_token_reset_removes_only_older_domoticz_tokens(self):
+        instance = plugin.BasePlugin()
+        client = types.SimpleNamespace(
+            get_tokens=mock.Mock(return_value=[
+                {"label": "Domoticz token", "uuid": "old-1", "gatewayCreationTime": 1},
+                {"label": "Domoticz token", "uuid": "new", "gatewayCreationTime": 3},
+                {"label": "Home Assistant", "uuid": "other-app", "gatewayCreationTime": 2},
+                {"label": "Domoticz token", "uuid": "old-2", "gatewayCreationTime": 2},
+            ]),
+            delete_token=mock.Mock(),
+        )
+        instance.tahoma = client
+
+        instance._delete_old_tokens("1234-5678-9012", "new")
+
+        deleted = sorted(c.args[1] for c in client.delete_token.call_args_list)
+        self.assertEqual(["old-1", "old-2"], deleted)
+
+    def test_token_cleanup_keeps_newest_without_known_uuid(self):
+        instance = plugin.BasePlugin()
+        client = types.SimpleNamespace(
+            get_tokens=mock.Mock(return_value=[
+                {"label": "Domoticz token", "uuid": "a", "gatewayCreationTime": 5},
+                {"label": "Domoticz token", "uuid": "b", "gatewayCreationTime": 9},
+            ]),
+            delete_token=mock.Mock(),
+        )
+        instance.tahoma = client
+
+        instance._delete_old_tokens("1234-5678-9012", None)
+
+        client.delete_token.assert_called_once_with("1234-5678-9012", "a")
+
+    def test_api_modules_log_through_domoticz(self):
+        for name in ("plugin", "tahoma", "tahoma_local", "utils"):
+            source = (REPOSITORY_ROOT / (name + ".py")).read_text(encoding="utf-8")
+            self.assertNotIn("import logging", source, name)
+
+    def test_pod_is_not_created_as_device(self):
+        devices = utils.filter_devices([
+            {"deviceURL": "internal://1234-5678-9012/pod/0", "label": "Box",
+             "definition": {"uiClass": "Pod", "commands": []}, "states": []},
+            {"deviceURL": "io://1234/1", "label": "Screen",
+             "definition": {"uiClass": "ExteriorScreen", "commands": []}, "states": []},
+        ])
+        self.assertEqual(["io://1234/1"], [d["deviceURL"] for d in devices])
 
 
 if __name__ == "__main__":

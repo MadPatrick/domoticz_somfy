@@ -7,21 +7,12 @@ class TahomaException(Exception):
         self.message = message
         super().__init__(self.message)
 
-    def __str__(self):
-        return str(self.message)
-        
+
 class TooManyRetries(TahomaException):
     """Too many retries to call API"""
     def __init__(self):
         self.message = "Failed to call Tahoma/Somfy API (too many retries)"
         super().__init__(self.message)
-
-class FailureWithErrorCode(TahomaException):
-    """Too many retries to call API"""
-    def __init__(self, code):
-        self.message = "Failed to call Tahoma/Somfy API (return code = {})".format(code)
-        super().__init__(self.message)
-
 
 class LoginFailure(TahomaException):
     """failed to login to API"""
@@ -35,4 +26,4 @@ class AuthenticationFailure(TahomaException):
     def __init__(self, action=""):
         self.message = "Authentication failed" + (f" during {action}" if action else "")
         super().__init__(self.message)
-    
+    

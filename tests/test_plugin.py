@@ -449,7 +449,8 @@ class PluginTests(unittest.TestCase):
         instance.refresh_daily_data = mock.Mock()
         instance.update_devices_status = mock.Mock()
         instance.update_connection_device = mock.Mock()
-        instance.create_devices = mock.Mock()
+        instance.create_devices = mock.Mock(
+            side_effect=lambda devs: instance._known_urls.update(d["deviceURL"] for d in devs))
         instance._device_sync_pending = True
         devices = [{"deviceURL": "io://garage#2"}]
         instance.tahoma = FakeLocalClient(devices)
@@ -865,6 +866,62 @@ class PluginTests(unittest.TestCase):
             with self.assertRaises(exceptions.TooManyRetries):
                 client.get_devices()
         self.assertEqual([mock.call(2), mock.call(4)], sleep.call_args_list)
+
+    def test_device_added_to_the_box_is_created_while_running(self):
+        instance = plugin.BasePlugin()
+        instance.connected = True
+        instance.update_devices_status = mock.Mock()
+        instance.update_connection_device = mock.Mock()
+        instance.create_devices = mock.Mock(
+            side_effect=lambda devs: instance._known_urls.update(d["deviceURL"] for d in devs))
+        instance._known_urls = {"io://screen", "io://deleted-in-domoticz"}
+
+        def device(url):
+            return {"deviceURL": url, "label": url, "definition": {"uiClass": "ExteriorScreen"}, "states": []}
+
+        new = device("io://new-screen")
+        instance._apply_poll([device("io://screen"), device("io://deleted-in-domoticz"), new])
+        instance._apply_poll([device("io://screen"), new])
+
+        instance.create_devices.assert_called_once_with([new])
+
+    def test_token_reset_removes_only_older_domoticz_tokens(self):
+        instance = plugin.BasePlugin()
+        client = types.SimpleNamespace(
+            get_tokens=mock.Mock(return_value=[
+                {"label": "Domoticz token", "uuid": "old-1", "gatewayCreationTime": 1},
+                {"label": "Domoticz token", "uuid": "new", "gatewayCreationTime": 3},
+                {"label": "Home Assistant", "uuid": "other-app", "gatewayCreationTime": 2},
+                {"label": "Domoticz token", "uuid": "old-2", "gatewayCreationTime": 2},
+            ]),
+            delete_token=mock.Mock(),
+        )
+        instance.tahoma = client
+
+        instance._delete_old_tokens("1234-5678-9012", "new")
+
+        deleted = sorted(c.args[1] for c in client.delete_token.call_args_list)
+        self.assertEqual(["old-1", "old-2"], deleted)
+
+    def test_token_cleanup_keeps_newest_without_known_uuid(self):
+        instance = plugin.BasePlugin()
+        client = types.SimpleNamespace(
+            get_tokens=mock.Mock(return_value=[
+                {"label": "Domoticz token", "uuid": "a", "gatewayCreationTime": 5},
+                {"label": "Domoticz token", "uuid": "b", "gatewayCreationTime": 9},
+            ]),
+            delete_token=mock.Mock(),
+        )
+        instance.tahoma = client
+
+        instance._delete_old_tokens("1234-5678-9012", None)
+
+        client.delete_token.assert_called_once_with("1234-5678-9012", "a")
+
+    def test_api_modules_log_through_domoticz(self):
+        for name in ("plugin", "tahoma", "tahoma_local", "utils"):
+            source = (REPOSITORY_ROOT / (name + ".py")).read_text(encoding="utf-8")
+            self.assertNotIn("import logging", source, name)
 
     def test_pod_is_not_created_as_device(self):
         devices = utils.filter_devices([

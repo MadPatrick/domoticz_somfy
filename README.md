@@ -158,14 +158,14 @@ Add the hardware to your Domoticz system and fill in the required fields
 | Connection | **Web** – via Somfy web server; **Local PIN** – direct connection using Gateway PIN (DNS required); **Local IP** – direct connection using IP address (no DNS required) |
 | Gateway PIN | Gateway PIN of your Somfy box (e.g. `1234-1234-1234`). Used in local modes to generate/activate the local API token. |
 | Local IP Address | Only for **Local IP** mode: IP address of your Somfy box (e.g. `192.168.1.100`). Leave empty for Web or Local PIN mode. |
-| Reset token | `False` by default; set `True` if token errors occur. The reset runs once; set it back to `False` afterwards (setting it to `True` again later starts a new reset) |
+| Reset token | `False` by default; set `True` if token errors occur. The reset runs once and removes the older tokens this plugin created (label "Domoticz token") from your Somfy account; tokens of other apps are kept. Set it back to `False` afterwards (setting it to `True` again later starts a new reset) |
 | Portnumber | Default `8443` |
 | Create 'my' devices | `No` by default; `Yes` adds a push button per screen that moves it to its stored 'my' position (only for screens that support it). Existing screens get the button on the next start; units that already exist are never duplicated. |
 | Debug logging | `Off` by default; `On` for verbose logs |
 
 
 🔧 After saving the configuration, devices are automatically created in **Devices**.
-Devices you add to the Somfy box later are created after the next restart of the plugin (Setup > Hardware > Update). A device you deleted in Domoticz is also created again at that restart.
+Devices you add to the Somfy box later are created automatically at the next poll. A device you deleted in Domoticz is not created again until the plugin restarts (Setup > Hardware > Update).
 
 If the box or the Somfy cloud cannot be reached when the plugin starts (for example after a power cut, when the box starts later than Domoticz), the plugin keeps running and retries the connection, first after 1 minute and then with longer intervals up to 15 minutes. Only wrong credentials or a missing Gateway PIN/IP stop the plugin until you change the settings.
 

@@ -1,5 +1,4 @@
 import requests
-import logging
 import exceptions
 import urllib.parse
 import datetime
@@ -27,7 +26,7 @@ class Tahoma:
 
     @property
     def logged_in(self):
-        logging.debug(
+        utils.debug(
             "checking logged in status: self.__logged_in = " + str(self.__logged_in) +
             " and self.__expiry_date (" + str(self.__expiry_date) +
             ") >= datetime.datetime.now() = " + str(self.__expiry_date >= datetime.datetime.now())
@@ -36,7 +35,7 @@ class Tahoma:
             return True
         elif self.__logged_in and (self.__expiry_date < datetime.datetime.now()):
             # Session expired: mark as logged out; caller must log in again
-            logging.debug("logged_in: session expired, marking as logged out")
+            utils.debug("logged_in: session expired, marking as logged out")
             self.__logged_in = False
         return self.__logged_in
 
@@ -54,12 +53,11 @@ class Tahoma:
         try:
             response = requests.post(url, data=data, headers=headers, timeout=self.timeout)
         except requests.exceptions.RequestException as exp:
-            Domoticz.Error("Login request failed: " + str(exp))
-            logging.error("Login request failed: " + str(exp))
+            utils.debug("Login request failed: " + str(exp))
             raise exceptions.LoginFailure("Network error during login: " + str(exp)) from exp
 
         Data = utils.response_json(response, "login")
-        logging.debug(
+        utils.debug(
             "Login response: status_code: '" + str(response.status_code) +
             "' response body: '" + str(Data) + "'"
         )
@@ -67,7 +65,7 @@ class Tahoma:
         if response.status_code == 200:
             self.__logged_in = True
             self.__expiry_date = datetime.datetime.now() + datetime.timedelta(seconds=self.logged_in_expiry)
-            logging.info(
+            utils.debug(
                 "Tahoma authentication succeeded, login valid until " +
                 self.__expiry_date.strftime("%Y-%m-%d %H:%M:%S")
             )
@@ -76,7 +74,7 @@ class Tahoma:
                 self.__logged_in = False
                 raise exceptions.LoginFailure("Login response contained no session cookie")
             self.cookie = cookie_tmp.split(';', 1)[0]
-            logging.debug(
+            utils.debug(
                 "login: cookies received, headers: '" + str(utils.masked_headers(response.headers)) + "'"
             )
 
@@ -86,17 +84,17 @@ class Tahoma:
             self.cookie = None
 
             if "Too many" in strData:
-                logging.error("Too many connections, must wait")
+                utils.debug("Too many connections, must wait")
                 raise exceptions.LoginFailure("Too many connections, must wait")
             elif "Bad credentials" in strData:
-                logging.error("login failed: Bad credentials, please update credentials and restart plugin")
+                utils.debug("login failed: Bad credentials, please update credentials and restart plugin")
                 raise exceptions.LoginFailure("Bad credentials, please update credentials and restart plugin")
             else:
-                logging.error("login failed, unhandled reason: " + strData)
+                utils.debug("login failed, unhandled reason: " + strData)
                 raise exceptions.LoginFailure("login failed, unhandled reason: " + strData)
 
         else:
-            logging.error(
+            utils.debug(
                 "other error occured during login: " + str(response.status_code) +
                 ", content: " + str(response)
             )
@@ -105,7 +103,7 @@ class Tahoma:
         return self.__logged_in
 
     def get_devices(self):
-        logging.debug("start get devices")
+        utils.debug("start get devices")
         Headers = {
             'Host': self.srvaddr,
             "Connection": "keep-alive",
@@ -120,11 +118,11 @@ class Tahoma:
             try:
                 response = requests.get(url, headers=Headers, timeout=self.timeout)
             except requests.exceptions.RequestException as exp:
-                logging.error("get_devices RequestException: " + str(exp))
+                utils.debug("get_devices RequestException: " + str(exp))
                 if i < attempts:
                     time.sleep(2 * i)
                 continue
-            logging.debug(
+            utils.debug(
                 "get device response: url '" + str(response.url) +
                 "' response headers: '" + str(utils.masked_headers(response.headers)) + "'"
             )
@@ -134,7 +132,7 @@ class Tahoma:
                     self.__logged_in = False
                 utils.handle_response(response, "get devices")
             Data = utils.response_json(response, "get devices")
-            logging.debug(
+            utils.debug(
                 "get device response: status '" + str(response.status_code) +
                 "' response body: '" + str(Data) + "'"
             )
@@ -146,7 +144,7 @@ class Tahoma:
         return filtered_list
 
     def send_command(self, json_data):
-        logging.debug("start command")
+        utils.debug("start command")
         Headers = {
             'Host': self.srvaddr,
             "Connection": "keep-alive",
@@ -155,10 +153,10 @@ class Tahoma:
             "Content-Type": "application/json",
             "Cookie": self.cookie
         }
-        logging.info("Sending command to tahoma api")
+        utils.debug("Sending command to tahoma api")
         debug_headers = dict(Headers)
         debug_headers["Cookie"] = "***"
-        logging.debug("onCommand: headers: '" + str(debug_headers) + "', data '" + str(json_data) + "'")
+        utils.debug("onCommand: headers: '" + str(debug_headers) + "', data '" + str(json_data) + "'")
 
         try:
             response = requests.post(
@@ -168,7 +166,7 @@ class Tahoma:
                 timeout=self.timeout
             )
         except requests.exceptions.RequestException as exp:
-            logging.error("Send command returns RequestException: " + str(exp))
+            utils.debug("Send command returns RequestException: " + str(exp))
             raise exceptions.TahomaException("Network error while sending command: " + str(exp)) from exp
 
         if response.status_code != 200:
@@ -176,9 +174,9 @@ class Tahoma:
             utils.handle_response(response, "send command")
 
         Data = utils.response_json(response, "send command")
-        logging.debug(
+        utils.debug(
             "command response: status '" + str(response.status_code) +
             "' response body: '" + str(Data) + "'"
         )
-        logging.debug("succeeded to post command: " + str(Data))
+        utils.debug("succeeded to post command: " + str(Data))
         return Data

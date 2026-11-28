@@ -78,7 +78,6 @@
 # Tahoma/Connexoon IO blind plugin
 import DomoticzEx as Domoticz
 import json
-import logging
 import exceptions
 import time
 import datetime
@@ -91,6 +90,8 @@ import urllib.request
 import ipaddress
 
 _CONNECTION_DEVICE_ID = "connection_indicator"
+# Label of the local API tokens this plugin creates (see tahoma_local.activate_token)
+TOKEN_LABEL = "Domoticz token"
 
 class BasePlugin:
     # How long (seconds) a command received before the Devices dictionary is
@@ -127,6 +128,9 @@ class BasePlugin:
         self._device_sync_pending = False
         # deviceURLs reported by the box but missing in Domoticz (logged once)
         self._missing_devices = set()
+        # deviceURLs that create_devices() has handled; a URL the box reports
+        # that is not in here is a device added to the box after the start
+        self._known_urls = set()
         # deviceURLs of sequential devices that only accept "cycle" (e.g. RTS
         # garage door module rts:GarageDoor4TRTSComponent): open/stop/close/stop
         self._cycle_devices = set()
@@ -289,18 +293,7 @@ class BasePlugin:
         # --- Logging setup ---
         if self._read_migrated_boolean_parameter("EnableDebug", "Mode6", False, extra_truthy=("Debug",)):
             Domoticz.Debugging(2)
-            logging.basicConfig(
-                format='%(asctime)s - %(levelname)-8s - %(filename)-18s - %(message)s',
-                level=logging.DEBUG
-            )
             DumpConfigToLog()
-        else:
-            logging.basicConfig(
-                format='%(asctime)s - %(levelname)-8s - %(filename)-18s - %(message)s',
-                level=logging.INFO
-            )
-
-        logging.info("Starting plugin version " + Parameters.get("Version", "Unknown"))
 
         # --- Enable heartbeat ---
         Domoticz.Heartbeat(1)
@@ -430,7 +423,7 @@ class BasePlugin:
                         "Please enter the Gateway PIN in the Gateway PIN field so a token can be generated."
                     )
                     return False
-                logging.debug("no token found, generating a new one using the PIN")
+                Domoticz.Debug("no token found, generating a new one using the PIN")
                 self._refresh_local_token(pin)
                 Domoticz.Log(f"Token created ({mode_name})")
             else:
@@ -488,7 +481,7 @@ class BasePlugin:
                     "FW: {protocol_version} | Mode: {mode}".format(**self._gateway_info)
                 )
             else:
-                logging.debug("No gateway information returned by the local API")
+                Domoticz.Debug("No gateway information returned by the local API")
         except Exception as e:
             Domoticz.Error("Failed to get gateway info: " + str(e))
 
@@ -523,7 +516,7 @@ class BasePlugin:
             raise exceptions.TahomaException("No valid Gateway PIN available for token generation")
         self._ensure_web_login()
         self.tahoma.generate_token(pin)
-        self.tahoma.activate_token(pin, self.tahoma.token)
+        activated = self.tahoma.activate_token(pin, self.tahoma.token) or {}
         setConfigItem('token', self.tahoma.token)
         setConfigItem('token_created', datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
         if self._reset_token_requested():
@@ -532,7 +525,37 @@ class BasePlugin:
                 "Local API token reset done. Set 'Reset local API token' back to No; "
                 "the new token is kept until then."
             )
+            self._delete_old_tokens(pin, activated.get("requestId"))
         return self.tahoma.token
+
+    def _delete_old_tokens(self, pin, new_uuid=None):
+        """After a token reset: remove the older tokens this plugin created
+        (label "Domoticz token") from the Somfy account, keeping the new one.
+        Tokens of other apps are never touched. Failures are only logged."""
+        try:
+            tokens = self.tahoma.get_tokens(pin)
+        except Exception as e:
+            Domoticz.Debug(f"Could not list local API tokens: {e}")
+            return
+        ours = [t for t in tokens
+                if isinstance(t, dict) and t.get("label") == TOKEN_LABEL and t.get("uuid")]
+        if len(ours) < 2:
+            return
+        if any(t["uuid"] == new_uuid for t in ours):
+            keep = new_uuid
+        else:
+            keep = max(ours, key=lambda t: t.get("gatewayCreationTime") or 0)["uuid"]
+        removed = 0
+        for t in ours:
+            if t["uuid"] == keep:
+                continue
+            try:
+                self.tahoma.delete_token(pin, t["uuid"])
+                removed += 1
+            except Exception as e:
+                Domoticz.Debug(f"Could not delete old token {t['uuid']}: {e}")
+        if removed:
+            Domoticz.Log(f"Removed {removed} old Domoticz token(s) from the Somfy account")
 
     def _maybe_reconnect(self):
         """Reconnect after repeated failures, waiting longer after every
@@ -920,9 +943,6 @@ class BasePlugin:
             Domoticz.Status(
                 f"Mode switched to {status_label}. Polling interval is now {standard_interval}s"
             )
-            logging.info(
-                f"Mode switched to {status_label}. Polling interval is now {standard_interval}s"
-            )
             self._last_mode = status_label
 
         if self.last_interval is None:
@@ -1005,6 +1025,14 @@ class BasePlugin:
             self.create_devices(filtered_devices)
             self._load_gateway_info()
             self._device_sync_pending = False
+        else:
+            # Devices added to the box while the plugin runs. A device the
+            # user deleted in Domoticz was known already, so it is not
+            # created again until the next restart.
+            new_devices = [d for d in filtered_devices if d.get("deviceURL") not in self._known_urls]
+            if new_devices:
+                Domoticz.Log("New device(s) on the box: " + ", ".join(d.get("label", "?") for d in new_devices))
+                self.create_devices(new_devices)
 
         self.update_devices_status(utils.filter_states(filtered_devices))
         self.update_connection_device(True)
@@ -1119,7 +1147,6 @@ class BasePlugin:
                         int_level = 0
                     if level != int_level:
                         Domoticz.Status("Updating device : " + Devices[dev].Units[status_num].Name)
-                        logging.info("Updating device : " + Devices[dev].Units[status_num].Name)
                         if level == 0:
                             nValue = 0
                             sValue = "0"
@@ -1152,15 +1179,15 @@ class BasePlugin:
                     return
                 if new_lumlevel != int_lumlevel and new_lumlevel != 120000:
                     Domoticz.Status("Updating device : " + Devices[dev].Units[1].Name)
-                    logging.info("Updating device : " + Devices[dev].Units[1].Name)
                     UpdateDevice(dev, 1, 3, str(lumlevel))
 
     def create_devices(self, filtered_devices):
-        logging.debug("create_devices: devices found, domoticz: "+str(len(Devices))+" API: "+str(len(filtered_devices)))
+        Domoticz.Debug("create_devices: devices found, domoticz: "+str(len(Devices))+" API: "+str(len(filtered_devices)))
         for device in filtered_devices:
-            logging.debug("create_devices: check if need to create device: "+device["label"])
+            Domoticz.Debug("create_devices: check if need to create device: "+device["label"])
 
             url = device["deviceURL"]
+            self._known_urls.add(url)
             label = device["label"]
             ui_class = device["definition"]["uiClass"]
             Domoticz.Debug("Device '{}' uiClass={} commands={} aliases={}".format(
@@ -1217,7 +1244,7 @@ class BasePlugin:
 
             is_new = url not in Devices
             if is_new:
-                logging.debug("create_devices: Must create new device: " + label)
+                Domoticz.Debug("create_devices: Must create new device: " + label)
                 Domoticz.Device(DeviceID=url)
                 existing_units = {}
             else:
@@ -1231,10 +1258,9 @@ class BasePlugin:
                     Domoticz.Log("Added missing unit %d (%s) for existing device: %s" % (unit_nr, kwargs["Name"], label))
 
             if is_new:
-                logging.info("New device created: " + label)
                 Domoticz.Log("New device created: " + label)
 
-        logging.debug("create_devices: finished create devices")
+        Domoticz.Debug("create_devices: finished create devices")
 
     def _create_my_devices(self):
         return str(Parameters.get("CreateMyDevice", "false")).lower() == "true"
@@ -1254,7 +1280,6 @@ class BasePlugin:
                 Used=1
             ).Create()
             Domoticz.Log("Connection indicator device created")
-            logging.info("Connection indicator device created")
 
     def update_connection_device(self, connected):
         if _CONNECTION_DEVICE_ID not in Devices:
@@ -1289,7 +1314,7 @@ class BasePlugin:
             unit.nValue = nValue
             unit.sValue = sValue
             unit.Update()
-            logging.info(f"Connection device updated: {sValue}")
+            Domoticz.Debug(f"Connection device updated: {sValue}")
 
     def load_config_txt(self, log=False):
         config_path = os.path.join(os.path.dirname(__file__), "config.txt")
@@ -1476,6 +1501,9 @@ def UpdateTimedOut(Device, status):
     if Device not in Devices or status not in ("available", "unavailable"):
         return
     timed_out = 1 if status == "unavailable" else 0
+    # Domoticz does not store TimedOut in its database: it reads this
+    # attribute from the plugin. After a restart it starts at 0 and the
+    # first poll (core:StatusState) sets it again.
     if Devices[Device].TimedOut != timed_out:
         Devices[Device].TimedOut = timed_out
         name = next(iter(Devices[Device].Units.values())).Name if Devices[Device].Units else Device
@@ -1487,7 +1515,7 @@ def UpdateTimedOut(Device, status):
 
 def UpdateDevice(Device, Unit, nValue, sValue, AlwaysUpdate=False):
     if Device in Devices:
-        logging.debug("Updating device " + Devices[Device].Units[Unit].Name +
+        Domoticz.Debug("Updating device " + Devices[Device].Units[Unit].Name +
                       " with current sValue '" + Devices[Device].Units[Unit].sValue +
                       "' to '" + sValue + "'")
         if AlwaysUpdate or (Devices[Device].Units[Unit].nValue != nValue) or (Devices[Device].Units[Unit].sValue != sValue):

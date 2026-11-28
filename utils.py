@@ -1,4 +1,3 @@
-import logging
 import exceptions
 import DomoticzEx as Domoticz
 
@@ -39,6 +38,13 @@ def rssi_to_signal_level(value):
     except (ValueError, TypeError):
         return None
     return int(round(max(0.0, min(rssi, 100.0)) / 10))
+
+def debug(msg, *args):
+    """Debug line in the Domoticz log (shown when the plugin's Debug is on).
+    Replaces the Python logging module, whose output never reached the
+    Domoticz log."""
+    Domoticz.Debug(str(msg) % args if args else str(msg))
+
 
 # (connect, read) timeout for the Somfy APIs: an unreachable box or cloud
 # fails after 3 s instead of blocking the Domoticz thread for the full 10 s.
@@ -112,18 +118,18 @@ def partial_alias(device):
 
 
 def filter_devices(Data):
-    logging.debug("start filter devices")
+    debug("start filter devices")
 
     if not any("uiClass" in str(d.get("definition", {})) for d in Data):
-        logging.error("filter_devices: missing uiClass in response")
-        logging.debug(str(Data))
+        Domoticz.Error("filter_devices: missing uiClass in response")
+        debug(str(Data))
         return []
 
     filtered_devices = []
     for device in Data:
         ui_class  = device["definition"]["uiClass"]
         device_url = device["deviceURL"]
-        logging.debug("filter_devices: Device name: " + device["label"] + " Device class: " + ui_class)
+        debug("filter_devices: Device name: " + device["label"] + " Device class: " + ui_class)
 
         is_io_or_rts = device_url.startswith("io://") or device_url.startswith("rts://")
         is_supported_io = ui_class in _SUPPORTED_IO_CLASSES and is_io_or_rts
@@ -132,9 +138,9 @@ def filter_devices(Data):
             is_supported_io = False
         if is_supported_io or is_temperature_device(device):
             filtered_devices.append(device)
-            logging.debug("supported device found: " + str(device))
+            debug("supported device found: " + str(device))
         else:
-            logging.debug("unsupported device found: " + str(device))
+            debug("unsupported device found: " + str(device))
             # Shown in the Domoticz log with plugin debug on, to identify devices to support
             Domoticz.Debug(
                 "Unsupported device: '{}' uiClass={} controllableName={} url={} states={}".format(
@@ -144,13 +150,13 @@ def filter_devices(Data):
                 )
             )
 
-    logging.debug("finished filter devices")
+    debug("finished filter devices")
     return filtered_devices
 
 
 def filter_states(Data):
     """Filters relevant state data from a device setup API reply."""
-    logging.debug("start filter states")
+    debug("start filter states")
     filtered_states = []
 
     for device in Data:
@@ -172,7 +178,7 @@ def filter_states(Data):
                 "deviceClass":  device_class,
                 "name":         "DeviceState"
             })
-            logging.debug("Device state: " + str(filtered_states[-1]))
+            debug("Device state: " + str(filtered_states[-1]))
 
     return filtered_states
 
@@ -232,7 +238,7 @@ def response_json(response, action):
     except ValueError as exc:
         body = getattr(response, "text", "")
         snippet = body.replace("\r", " ").replace("\n", " ")[:200]
-        logging.error(
+        debug(
             "invalid JSON during " + action +
             ", status: " + str(getattr(response, "status_code", "unknown")) +
             ", body: " + snippet
@@ -245,20 +251,20 @@ def handle_response(response, action):
     if 200 <= response.status_code < 300:
         return
     if 300 <= response.status_code < 400:
-        logging.error("status code " + str(response.status_code) + " this is likely a bug")
+        debug("status code " + str(response.status_code) + " this is likely a bug")
         raise exceptions.TahomaException("failed request during " + action + ": " + str(response.status_code))
     elif response.status_code == 400:
-        logging.error("status code " + str(response.status_code) + " bad request, check url or body")
+        debug("status code " + str(response.status_code) + " bad request, check url or body")
         raise exceptions.TahomaException("failed request during " + action + ", check url or body: " + str(response.status_code))
     elif response.status_code == 401:
-        logging.error("status code " + str(response.status_code) + " authorisation failed, check credentials")
+        debug("status code " + str(response.status_code) + " authorisation failed, check credentials")
         raise exceptions.AuthenticationFailure(action)
     elif response.status_code == 404:
-        logging.error("status code " + str(response.status_code) + " server not found")
+        debug("status code " + str(response.status_code) + " server not found")
         raise exceptions.TahomaException("failed request during " + action + ", server not found: " + str(response.status_code))
     elif response.status_code >= 500:
-        logging.error("status code " + str(response.status_code) + " a server sided problem")
+        debug("status code " + str(response.status_code) + " a server sided problem")
         raise exceptions.TahomaException("failed request during " + action + ": " + str(response.status_code))
     else:
-        logging.error("status code " + str(response.status_code))
+        debug("status code " + str(response.status_code))
         raise exceptions.TahomaException("failed request during " + action + ": " + str(response.status_code))

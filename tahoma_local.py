@@ -10,15 +10,6 @@ import urllib3
 from contextlib import contextmanager
 
 
-def _masked_headers(headers):
-    """Return response/request headers with authentication data redacted."""
-    masked = dict(headers)
-    for key in list(masked):
-        if key.lower() in ("authorization", "cookie", "set-cookie"):
-            masked[key] = "***"
-    return masked
-
-
 @contextmanager
 def _suppress_insecure_warning():
     """Locally suppress urllib3's InsecureRequestWarning for requests to the
@@ -36,7 +27,7 @@ class TahomaWebApi:
     headers_json = {"Content-Type": "application/json"}
     headers_with_token = {"Content-Type": "application/json"}
     login_url = "/enduser-mobile-web/enduserAPI/login"
-    timeout = 10
+    timeout = utils.REQUEST_TIMEOUT
     __expiry_date = datetime.datetime.now()
     logged_in_expiry_days = 6
     cookie = None
@@ -70,11 +61,11 @@ class TahomaWebApi:
             logging.debug(
                 "login: cookie present = %s, headers = %s",
                 bool(response.cookies),
-                _masked_headers(response.headers),
+                utils.masked_headers(response.headers),
             )
 
         elif ((response.status_code == 401) or (response.status_code == 400)):
-            strData = Data["error"]
+            strData = str(Data.get("error", "")) if isinstance(Data, dict) else ""
             self.__logged_in = False
             self.cookie = None
 
@@ -149,34 +140,6 @@ class TahomaWebApi:
             logging.error(f"activate token: unexpected status code {response.status_code}")
             raise exceptions.TahomaException(f"Failed to activate token: unexpected status {response.status_code}")
 
-    def get_tokens(self, pin):
-        url_act = "/enduser-mobile-web/enduserAPI/config/"+pin+"/local/tokens/devmode"
-        response = requests.get(self.base_url_web + url_act, headers=self.headers_json, cookies=self.cookie, timeout=self.timeout)
-        data = utils.response_json(response, "get tokens")
-
-        if response.status_code == 200:
-            logging.debug("succeeded to get token metadata")
-        elif ((response.status_code == 401) or (response.status_code == 400)):
-            self.__logged_in = False
-            self.cookie = None
-            logging.error("failed to get tokens")
-            raise exceptions.LoginFailure("failed to get tokens")
-        return data
-
-    def delete_tokens(self, pin, uuid):
-        url_del = "/enduser-mobile-web/enduserAPI/config/"+pin+"/local/tokens/"+str(uuid)
-        response = requests.delete(self.base_url_web + url_del, headers=self.headers_json, cookies=self.cookie, timeout=self.timeout)
-        data = utils.response_json(response, "delete token")
-
-        if response.status_code == 200:
-            logging.debug("succeeded to delete the local API token")
-        elif ((response.status_code == 401) or (response.status_code == 400)):
-            self.__logged_in = False
-            self.cookie = None
-            logging.error("failed to delete token")
-            raise exceptions.LoginFailure("failed to delete tokens")
-        return data
-
 class SomfyBox(TahomaWebApi):
     def __init__(self, pin=None, port=8443, ip=None, verify=False):
         host = ip if ip else str(pin) + ".local"
@@ -197,7 +160,7 @@ class SomfyBox(TahomaWebApi):
         if self.token is None or self.token == "0":
             raise exceptions.TahomaException("No token has been provided")
         with _suppress_insecure_warning():
-            response = requests.get(self.base_url_local + "/setup/gateways", headers=self.headers_with_token, verify=self.verify, timeout=10)
+            response = requests.get(self.base_url_local + "/setup/gateways", headers=self.headers_with_token, verify=self.verify, timeout=self.timeout)
         logging.debug(response)
         if response.status_code == 200:
             data = utils.response_json(response, "get gateways")
@@ -219,7 +182,7 @@ class SomfyBox(TahomaWebApi):
                     self.base_url_local + "/setup/devices",
                     headers=self.headers_with_token,
                     verify=self.verify,
-                    timeout=10
+                    timeout=self.timeout
                 )
         except requests.exceptions.RequestException as exp:
             raise exceptions.TahomaException(
@@ -264,5 +227,4 @@ class SomfyBox(TahomaWebApi):
         data = utils.response_json(response, "send command")
         logging.debug("command response: status '" + str(response.status_code) + "' response body: '"+str(data)+"'")
         logging.debug("succeeded to post command: " + str(data))
-        self.execId = data['execId']
         return data

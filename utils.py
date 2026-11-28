@@ -40,6 +40,20 @@ def rssi_to_signal_level(value):
         return None
     return int(round(max(0.0, min(rssi, 100.0)) / 10))
 
+# (connect, read) timeout for the Somfy APIs: an unreachable box or cloud
+# fails after 3 s instead of blocking the Domoticz thread for the full 10 s.
+REQUEST_TIMEOUT = (3, 10)
+
+
+def masked_headers(headers):
+    """Return response/request headers with authentication data redacted."""
+    masked = dict(headers)
+    for key in list(masked):
+        if key.lower() in ("authorization", "cookie", "set-cookie"):
+            masked[key] = "***"
+    return masked
+
+
 # Supported uiClasses for io:// and rts:// devices
 _SUPPORTED_IO_CLASSES = {
     "RollerShutter",
@@ -116,9 +130,7 @@ def filter_devices(Data):
         if ui_class in ("Light", "TemperatureSensor") and not device_url.startswith("io://"):
             # Only io lights/sensors report state; RTS lights are not supported
             is_supported_io = False
-        is_pod = ui_class == "Pod" and device_url.startswith("internal://")
-
-        if is_supported_io or is_pod or is_temperature_device(device):
+        if is_supported_io or is_temperature_device(device):
             filtered_devices.append(device)
             logging.debug("supported device found: " + str(device))
         else:

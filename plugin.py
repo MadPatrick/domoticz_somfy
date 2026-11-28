@@ -7,10 +7,10 @@
 #
 ###################################################################################
 """
-<plugin key="tahomaIO" name="Somfy Tahoma or Connexoon plugin" author="MadPatrick" version="5.5.3" externallink="https://github.com/MadPatrick/domoticz_somfy">
+<plugin key="tahomaIO" name="Somfy Tahoma or Connexoon plugin" author="MadPatrick" version="5.5.4" externallink="https://github.com/MadPatrick/domoticz_somfy">
     <description>
         <h2>Somfy TaHoma / Connexoon</h2>
-        <p><strong>Version:</strong> 5.5.3</p>
+        <p><strong>Version:</strong> 5.5.4</p>
         <p>Connects Domoticz to a Somfy TaHoma or Connexoon gateway through the local API or legacy web API.</p>
         <h3>Features</h3>
         <ul>
@@ -23,7 +23,7 @@
         </ul>
         <h3>Configuration</h3>
         <p>Local IP mode is recommended. Enable Developer Mode on the gateway, enter the gateway PIN and local IP address, and keep port 8443 unless the gateway uses a different port.</p>
-        <p>Advanced polling, sunrise, sunset and Domoticz API settings are available in <code>config.txt</code>.</p>
+        <p>Advanced polling, sunrise, sunset and Domoticz API settings are available in <code>config.txt</code> (copy <code>config.txt.example</code> to start).</p>
     </description>
     <params>
         <param field="Username" label="Username" width="200px" required="true" default="">
@@ -97,6 +97,10 @@ class BasePlugin:
     # ready (e.g. while onStart is still logging in / syncing devices) is
     # held for retry before being dropped.
     PENDING_COMMAND_MAX_AGE_SECS = 120
+    # Waiting time between retries of a failed startup or reconnect; doubles
+    # after every failure up to the maximum.
+    RETRY_MIN_SECS = 60
+    RETRY_MAX_SECS = 900
 
     def __init__(self):
         self.enabled = False
@@ -104,11 +108,7 @@ class BasePlugin:
         # Devices mapping to be used safely. Keep this separate from `enabled`,
         # which controls heartbeat processing and connection recovery.
         self.devices_ready = False
-        self.heartbeat = False
         self.runCounter = 0
-        self.command_data = None
-        self.command = False
-        self.actions_serialized = []
         self.local = False
         self.local_ip_mode = False  # True when ConnectionMode == "LocalIP"
 
@@ -137,8 +137,7 @@ class BasePlugin:
         # Sunrise/sunset / daily refresh
         self.last_sunrise = None
         self.last_sunset = None
-        self.sun_refresh_time = "02:00"  # Fallback
-        self.last_sun_refresh_ts = datetime.datetime.min
+        self.sun_refresh_time = "02:15"  # Fallback, same as config.txt.example
         # After a failed sunrise/sunset fetch: when to try again, and whether
         # the failure was already logged as an error
         self._sun_retry_at = None
@@ -146,9 +145,6 @@ class BasePlugin:
         self._last_logged_sunrise = None
         self._last_logged_sunset = None
         self.last_interval = None
-
-        self.last_sunrise_ts = None
-        self.last_sunset_ts = None
 
         # Domoticz / polling defaults
         self.domoticz_host = "127.0.0.1"
@@ -163,15 +159,27 @@ class BasePlugin:
         self.temp_interval_end = time.time()
 
         self.connected = None  # None = unknown, True = connected, False = error
-        self._last_connected_time = None
         self._last_error = ""
         self._temp_log_active = False
-        self._sun_refreshed_today = None  # type: Optional[datetime.date]  # Track which date we last refreshed
+        self._sun_refreshed_today = None  # date of the last sunrise/sunset refresh
         self._gateway_info = {}
+
+        # Startup that failed for a temporary reason (no internet, box or
+        # Somfy cloud unreachable) is retried from onHeartbeat instead of
+        # leaving the plugin disabled until it is restarted.
+        self._setup_pending = False
+        self._setup_retry_at = 0.0
+        self._setup_backoff = self.RETRY_MIN_SECS
+        self._pin = None
 
         # Login failure tracking / auto-reconnect
         self._login_fail_count = 0
         self._max_login_failures = 3  # number of consecutive failures before a reconnect is attempted
+        # A failed reconnect waits longer each time (up to RETRY_MAX_SECS),
+        # and only the first failure of an outage is logged as an error.
+        self._next_reconnect_at = 0.0
+        self._reconnect_backoff = self.RETRY_MIN_SECS
+        self._reconnect_error_logged = False
 
     def _read_int_parameter(self, field, default, minimum=None, maximum=None):
         raw = Parameters.get(field, "")
@@ -336,150 +344,153 @@ class BasePlugin:
             self.local_ip_mode = False
             Domoticz.Log("Web connection configured (via Somfy cloud)")
 
-        # Web mode always needs a cloud session. Local modes can start with an
-        # already-stored bearer token and only need the cloud when that token
-        # must be created or refreshed (handled by _refresh_local_token()).
-        if not self.local:
-            try:
-                self._ensure_web_login()
-            except Exception as exp:
-                Domoticz.Error("Failed to login: " + str(exp))
-                return False
-
-        # pin (Address) is used by setup_and_sync_devices for token management.
-        # Only allow command dispatch after the complete device setup succeeded;
-        # touching Devices earlier makes DomoticzEx log native FindDevice errors.
-        if not self.setup_and_sync_devices(pin):
-            return False
+        # A temporary failure (no internet, Somfy cloud or box unreachable)
+        # keeps the plugin enabled and is retried from onHeartbeat. Only a
+        # configuration error disables it until the settings are changed.
+        self._pin = pin
         self.devices_ready = True
         self.enabled = True
+        try:
+            done = self._run_setup()
+        except Exception as exp:
+            self._setup_failed(exp)
+            return self.enabled
+        if not done:
+            self.enabled = False
+            self.devices_ready = False
+            return False
         return True
 
+    def _run_setup(self):
+        """Log in (web mode) and sync the devices. Returns False on a
+        configuration error; raises on a temporary error."""
+        if not self.local:
+            self._ensure_web_login()
+        return self.setup_and_sync_devices(self._pin)
+
+    def _setup_failed(self, exp):
+        """Schedule a new startup attempt; only the first failure is an error.
+        Wrong credentials are not retried (that could get the account blocked)."""
+        if "Bad credentials" in str(exp):
+            Domoticz.Error(f"Startup failed: {exp}")
+            self._setup_pending = False
+            self.enabled = False
+            self.devices_ready = False
+            return
+        message = f"Startup failed, retrying in {self._setup_backoff}s: {exp}"
+        if self._setup_pending:
+            Domoticz.Debug(message)
+        else:
+            Domoticz.Error(message)
+        self._setup_pending = True
+        self._setup_retry_at = time.time() + self._setup_backoff
+        self._setup_backoff = min(self._setup_backoff * 2, self.RETRY_MAX_SECS)
+        self.connected = False
+        self._last_error = _short_error(exp)
+        try:
+            self.create_connection_device()
+            self.update_connection_device(False)
+        except Exception as e:
+            Domoticz.Debug(f"Connection device not updated: {e}")
+
+    def _retry_setup(self):
+        """Called from onHeartbeat while a failed startup is pending."""
+        if time.time() < self._setup_retry_at:
+            return
+        try:
+            done = self._run_setup()
+        except Exception as exp:
+            self._setup_failed(exp)
+            return
+        self._setup_pending = False
+        self._setup_backoff = self.RETRY_MIN_SECS
+        if not done:
+            self.enabled = False
+            return
+        Domoticz.Status("Startup completed after an earlier failure")
+        self.runCounter = 0
+
     def setup_and_sync_devices(self, pin):
+        """Load or create the local token, fetch the devices and create them
+        in Domoticz. Returns False on a configuration error that a retry
+        cannot fix; raises on a temporary error (no internet, cloud or box
+        unreachable)."""
         if not self.local and not self.tahoma.logged_in:
-            Domoticz.Error("TaHoma not logged in")
-            return False
+            raise exceptions.LoginFailure("TaHoma not logged in")
+
+        mode_name = "Local IP mode" if self.local_ip_mode else "Local PIN mode"
 
         # --- TOKEN ---
         if self.local:
-            logging.debug("check if token stored in configuration")
             confToken = getConfigItem('token', '0')
-
-            if self.local_ip_mode:
-                # In Local IP mode the PIN is still available for token generation via web API.
-                if confToken in (None, "", "0") or self._token_reset_pending():
-                    if not self._valid_pin(pin):
-                        Domoticz.Error(
-                            "Local IP mode: no stored token and no valid Gateway PIN. "
-                            "Please enter the Gateway PIN in the Gateway PIN field so a token can be generated."
-                        )
-                        self.enabled = False
-                        return False
-                    logging.debug("no token found (LocalIP mode), generating a new one using PIN")
-                    self._refresh_local_token(pin)
-                    Domoticz.Log("Token created (LocalIP mode)")
-                else:
-                    logging.debug("found token in configuration (LocalIP mode)")
-                    self.tahoma.token = confToken
-                    Domoticz.Log("Token present (LocalIP mode), loaded from configuration")
+            if confToken in (None, "", "0") or self._token_reset_pending():
+                if not self._valid_pin(pin):
+                    Domoticz.Error(
+                        f"{mode_name}: no stored token and no valid Gateway PIN. "
+                        "Please enter the Gateway PIN in the Gateway PIN field so a token can be generated."
+                    )
+                    return False
+                logging.debug("no token found, generating a new one using the PIN")
+                self._refresh_local_token(pin)
+                Domoticz.Log(f"Token created ({mode_name})")
             else:
-                if confToken in (None, "", "0") or self._token_reset_pending():
-                    if not self._valid_pin(pin):
-                        Domoticz.Error(
-                            "Local PIN mode: no stored token and no valid Gateway PIN. "
-                            "Please enter the Gateway PIN in the Gateway PIN field so a token can be generated."
-                        )
-                        self.enabled = False
-                        return False
-                    logging.debug("no token found, generate a new one")
-                    self._refresh_local_token(pin)
-                    Domoticz.Log("Token created")
-                else:
-                    logging.debug("found token in configuration")
-                    self.tahoma.token = confToken
-                    Domoticz.Log("Token present, loaded from configuration")
+                self.tahoma.token = confToken
+                Domoticz.Log(f"Token present ({mode_name}), loaded from configuration")
 
         # --- FETCH DEVICES ---
+        fetched = True
         try:
             filtered_devices = self.tahoma.get_devices()
         except exceptions.AuthenticationFailure:
-            if self.local:
-                if self.local_ip_mode:
-                    if not pin or pin == "1234-1234-1234":
-                        Domoticz.Error(
-                            "Local IP mode: stored token rejected and no valid Gateway PIN. "
-                            "Please enter the Gateway PIN and set Reset token to Yes."
-                        )
-                        self.enabled = False
-                        return False
-                    Domoticz.Log("Local IP mode: stored token rejected (401), regenerating token using PIN...")
-                    try:
-                        self._refresh_local_token(pin)
-                        Domoticz.Log("Token refreshed (LocalIP mode)")
-                        filtered_devices = self.tahoma.get_devices()
-                    except Exception as retry_e:
-                        Domoticz.Error("Failed to get devices after token regeneration: " + str(retry_e))
-                        self.enabled = False
-                        return False
-                else:
-                    Domoticz.Log("Stored token rejected (401), regenerating token...")
-                    try:
-                        self._refresh_local_token(pin)
-                        Domoticz.Log("Token refreshed")
-                        filtered_devices = self.tahoma.get_devices()
-                    except Exception as retry_e:
-                        Domoticz.Error("Failed to get devices after token regeneration: " + str(retry_e))
-                        self.enabled = False
-                        return False
-            else:
-                Domoticz.Error("Failed to get devices: authentication failure")
-                self.enabled = False
+            if not self.local:
+                raise
+            if not self._valid_pin(pin):
+                Domoticz.Error(
+                    f"{mode_name}: stored token rejected and no valid Gateway PIN. "
+                    "Please enter the Gateway PIN and set Reset token to Yes."
+                )
                 return False
+            Domoticz.Log(f"{mode_name}: stored token rejected (401), creating a new token using the PIN...")
+            self._refresh_local_token(pin)
+            Domoticz.Log("Token refreshed")
+            filtered_devices = self.tahoma.get_devices()
         except exceptions.TahomaException as e:
+            # Box unreachable: start anyway, the first good poll syncs the devices
             Domoticz.Error("Failed to get devices: " + str(e))
-            self.connected = False
             filtered_devices = []
+            fetched = False
 
         self.create_devices(filtered_devices)
-        self._device_sync_pending = not filtered_devices
+        self._device_sync_pending = not fetched
 
-        # --- FETCH GATEWAY INFO (local mode only) ---
-        if self.local:
-            try:
-                gateways = self.tahoma.get_gateways()
-                self._gateway_info = utils.parse_gateway_info(gateways)
-                if self._gateway_info:
-                    Domoticz.Log(
-                        "Gateway: {type_label} | Status: {connectivity} | "
-                        "FW: {protocol_version} | Mode: {mode}".format(**self._gateway_info)
-                    )
-                    logging.debug(
-                        "Gateway info: type=%s, status=%s, firmware=%s, mode=%s",
-                        self._gateway_info.get("type_label", ""),
-                        self._gateway_info.get("connectivity", ""),
-                        self._gateway_info.get("protocol_version", ""),
-                        self._gateway_info.get("mode", ""),
-                    )
-                else:
-                    logging.debug("No gateway information returned by the local API")
-            except Exception as e:
-                Domoticz.Error("Failed to get gateway info: " + str(e))
-                logging.error("Failed to get gateway info: " + str(e))
+        if fetched:
+            self._load_gateway_info()
 
         self.create_connection_device()
 
         # --- STATUS UPDATEN ---
         self.update_devices_status(utils.filter_states(filtered_devices))
 
-        if filtered_devices:
-            self.connected = True
-            self._last_connected_time = datetime.datetime.now()
-            self.update_connection_device(True)
-        else:
-            self.connected = False
-            self.update_connection_device(False)
+        self.connected = fetched
+        self.update_connection_device(fetched)
 
         return True
+
+    def _load_gateway_info(self):
+        """Gateway type and firmware for the connection device (local mode only)."""
+        if not self.local:
+            return
+        try:
+            self._gateway_info = utils.parse_gateway_info(self.tahoma.get_gateways())
+            if self._gateway_info:
+                Domoticz.Log(
+                    "Gateway: {type_label} | Status: {connectivity} | "
+                    "FW: {protocol_version} | Mode: {mode}".format(**self._gateway_info)
+                )
+            else:
+                logging.debug("No gateway information returned by the local API")
+        except Exception as e:
+            Domoticz.Error("Failed to get gateway info: " + str(e))
 
     def _valid_pin(self, pin):
         return bool(pin and pin != "1234-1234-1234")
@@ -523,50 +534,62 @@ class BasePlugin:
             )
         return self.tahoma.token
 
+    def _maybe_reconnect(self):
+        """Reconnect after repeated failures, waiting longer after every
+        failed attempt. Returns the device list fetched by a successful
+        local reconnect (so the caller can use it), otherwise None."""
+        if self._login_fail_count < self._max_login_failures:
+            return None
+        if time.time() < self._next_reconnect_at:
+            return None
+        return self._do_reconnect()
+
     def _do_reconnect(self):
-        Domoticz.Log("Trying to reconnect/re-login to Tahoma...")
+        Domoticz.Debug("Trying to reconnect/re-login to Tahoma...")
+        filtered_devices = None
         try:
             if self.local:
                 pin = self._read_gateway_pin()
                 confToken = getConfigItem('token', '0')
                 if confToken not in (None, "", "0") and not self._token_reset_pending():
                     self.tahoma.token = confToken
-                    Domoticz.Log("Reconnect using stored local API token")
                 else:
                     self._refresh_local_token(pin)
                     Domoticz.Log("Reconnect created a fresh local API token")
                 try:
-                    self.tahoma.get_devices()
+                    filtered_devices = self.tahoma.get_devices()
                 except exceptions.AuthenticationFailure:
                     # The stored token was revoked (e.g. removed in the Somfy
                     # account or after a box reset): create a new one.
                     Domoticz.Log("Stored local API token rejected (401), creating a new one")
                     self._refresh_local_token(pin)
-                    self.tahoma.get_devices()
+                    filtered_devices = self.tahoma.get_devices()
             else:
                 self._ensure_web_login()
-            Domoticz.Log("Reconnect successful.")
-            self._login_fail_count = 0
-            self.connected = True
-            self._last_error = ""
-            self._last_connected_time = datetime.datetime.now()
         except Exception as e:
-            Domoticz.Error(f"Reconnect failed, will try again next heartbeat: {e}")
+            message = f"Reconnect failed, next attempt in {self._reconnect_backoff}s: {e}"
+            if self._reconnect_error_logged:
+                Domoticz.Debug(message)
+            else:
+                Domoticz.Error(message)
+                self._reconnect_error_logged = True
+            self._next_reconnect_at = time.time() + self._reconnect_backoff
+            self._reconnect_backoff = min(self._reconnect_backoff * 2, self.RETRY_MAX_SECS)
+            return None
+
+        Domoticz.Log("Reconnect successful.")
+        self._login_fail_count = 0
+        self._next_reconnect_at = 0.0
+        self._reconnect_backoff = self.RETRY_MIN_SECS
+        self._reconnect_error_logged = False
+        self.connected = True
+        self._last_error = ""
+        return filtered_devices
 
     def onStop(self):
         self.enabled = False
         self.devices_ready = False
-        logging.info("Plugin stopped")
         Domoticz.Log("Plugin stopped")
-        self.heartbeat = False
-
-    def onConnect(self, Connection, Status, Description):
-        # Not used by this plugin: no Domoticz.Connection(...) object is ever
-        # created, so Domoticz never invokes this callback. All I/O (login,
-        # event fetch, command dispatch) happens synchronously via
-        # onCommand/onHeartbeat instead. Kept as a no-op because Domoticz
-        # requires the callback to exist.
-        Domoticz.Debug("onConnect called (not used by this plugin; I/O is synchronous via onCommand/onHeartbeat)")
 
     def refresh_daily_data(self):
         """
@@ -601,22 +624,8 @@ class BasePlugin:
             api_url = f"http://{self.domoticz_host}:{self.domoticz_port}/json.htm?type=command&param=getSunRiseSet"
             with urllib.request.urlopen(api_url, timeout=10) as response:
                 data = json.loads(response.read().decode('utf-8'))
-                sunrise_full = data.get("Sunrise", "06:00:00")
-                sunset_full  = data.get("Sunset", "22:00:00")
-
-                self.last_sunrise = sunrise_full[:5]
-                self.last_sunset  = sunset_full[:5]
-
-                self.last_sunrise_ts = now.replace(
-                    hour=int(self.last_sunrise.split(":")[0]),
-                    minute=int(self.last_sunrise.split(":")[1]),
-                    second=0, microsecond=0
-                )
-                self.last_sunset_ts = now.replace(
-                    hour=int(self.last_sunset.split(":")[0]),
-                    minute=int(self.last_sunset.split(":")[1]),
-                    second=0, microsecond=0
-                )
+                self.last_sunrise = data.get("Sunrise", "06:00:00")[:5]
+                self.last_sunset  = data.get("Sunset", "22:00:00")[:5]
 
             self._sun_retry_at = None
             self._sun_error_logged = False
@@ -659,12 +668,6 @@ class BasePlugin:
         night_str = f"{night_start_min // 60:02d}:{night_start_min % 60:02d}"
 
         return f"Day starts {day_str} | Night starts {night_str}"
-
-    def onMessage(self, Connection, Data):
-        # Not used by this plugin: no Domoticz.Connection(...) object is ever
-        # created, so Domoticz never invokes this callback. Kept as a no-op
-        # because Domoticz requires the callback to exist.
-        Domoticz.Debug("onMessage called (not used by this plugin; I/O is synchronous via onCommand/onHeartbeat)")
 
     def onCommand(self, DeviceId, Unit, Command, Level, Hue):
         Domoticz.Debug(f"onCommand: DeviceId: {DeviceId}, Unit: {Unit}, Command: {Command}, Level: {Level}, Hue: {Hue}")
@@ -716,23 +719,24 @@ class BasePlugin:
             )
             return False
 
-        try:
-            device_name = Devices[DeviceId].Units[Unit].Name
-        except NameError:
-            # Residual fallback: devices_ready was True but Devices still
-            # wasn't ready. Same queue-for-retry handling as above.
-            self._queue_command_for_retry(
-                DeviceId, Unit, Command, Level, Hue, first_seen,
-                "Devices dictionary not available yet (plugin still starting up?)"
+        if self._setup_pending:
+            Domoticz.Error(
+                f"Command for DeviceId {DeviceId}/Unit {Unit} ignored: no connection to the box yet "
+                f"({self._last_error or 'startup pending'})"
             )
             return False
+
+        try:
+            device_name = Devices[DeviceId].Units[Unit].Name
         except KeyError:
             Domoticz.Error(f"Unknown DeviceId/Unit {DeviceId}/{Unit} in onCommand, ignoring command.")
             return False
 
-        self.actions_serialized = []
-        commands_serialized = []
-        action = {}
+        if not DeviceId.startswith(("io://", "rts://")):
+            # e.g. the hidden "Pod" device that older versions created
+            Domoticz.Error(f"Device {device_name} cannot be controlled, ignoring command.")
+            return False
+
         commands = {}
         params = []
 
@@ -828,45 +832,28 @@ class BasePlugin:
             Domoticz.Error(f"Unit {Unit} not supported")
             return False
 
-        commands_serialized.append(commands)
-        action["deviceURL"] = DeviceId
-        action["commands"] = commands_serialized
-        self.actions_serialized.append(action)
-
         data = {
             "label": f"Domoticz - {device_name} - {commands['name']}",
-            "actions": self.actions_serialized
+            "actions": [{"deviceURL": DeviceId, "commands": [commands]}]
         }
-        if self.local:
-            self.command_data = data
-        else:
-            self.command_data = json.dumps(data, indent=None, sort_keys=True)
+        # The local API takes the dict as JSON body, the web API a JSON string
+        command_data = data if self.local else json.dumps(data, indent=None, sort_keys=True)
 
         if not self.local and not self.tahoma.logged_in:
             Domoticz.Log("Not logged in, trying to login")
-            self.command = True
             try:
                 self._ensure_web_login()
             except Exception as e:
                 self._login_fail_count += 1
                 Domoticz.Error(f"Login failed, aborting command: {e}")
-                if self._login_fail_count >= self._max_login_failures:
-                    self._do_reconnect()
+                self._maybe_reconnect()
                 return False
-
-            if not self.tahoma.logged_in:
-                self._login_fail_count += 1
-                Domoticz.Error("Login failed (no exception raised), aborting command")
-                if self._login_fail_count >= self._max_login_failures:
-                    self._do_reconnect()
-                return False
-
             self._login_fail_count = 0
 
         # Send command
         try:
             try:
-                self.tahoma.send_command(self.command_data)
+                self.tahoma.send_command(command_data)
             except exceptions.TahomaException:
                 # Web mode: the cloud session can expire before our own expiry
                 # time; send_command() then marks us logged out. Log in again
@@ -875,31 +862,25 @@ class BasePlugin:
                     raise
                 Domoticz.Log("Web session expired, logging in again and retrying command")
                 self._ensure_web_login()
-                self.tahoma.send_command(self.command_data)
+                self.tahoma.send_command(command_data)
             self.temp_interval_end = time.time() + self.temp_time
             self.runCounter = 0
-
-        except (exceptions.TooManyRetries,
-                exceptions.FailureWithErrorCode,
-                Exception) as exp:
+        except Exception as exp:
             Domoticz.Error(f"Failed to send command: {exp}")
-            if not self.local:
-                self.actions_serialized = []
             return False
 
         return True
-
-    def onDisconnect(self, Connection):
-        # Not used by this plugin: no Domoticz.Connection(...) object is ever
-        # created, so Domoticz never invokes this callback. Kept as a no-op
-        # because Domoticz requires the callback to exist.
-        Domoticz.Debug("onDisconnect called (not used by this plugin; I/O is synchronous via onCommand/onHeartbeat)")
 
     def onHeartbeat(self):
         self.runCounter -= 1
 
         if not self.enabled:
             return False
+
+        if self._setup_pending:
+            self._retry_setup()
+            if self._setup_pending or not self.enabled:
+                return True
 
         self._flush_pending_commands()
 
@@ -978,93 +959,71 @@ class BasePlugin:
         #
         # Polling cycle
         #
-        if self.runCounter <= 0 or self.heartbeat:
+        if self.runCounter <= 0:
             # Keep all DomoticzEx/plugin activity on the Domoticz callback
             # thread. Native Python worker threads can be routed through the
             # wrong plugin interpreter on older Domoticz/Python 3.11 builds,
             # resulting in a null/invalid Devices dictionary in FindDevice.
-            filtered_devices = None
-
             try:
-                if self.local:
-                    filtered_devices = self.tahoma.get_devices()
-                else:
-                    if not self.tahoma.logged_in:
-                        self.tahoma.tahoma_login(
-                            str(Parameters["Username"]),
-                            str(Parameters["Password"])
-                        )
-                    filtered_devices = self.tahoma.get_devices()
-
-                if self.connected is False:
-                    Domoticz.Log("Connection restored")
-
-                self.connected = True
-                self._last_error = ""
-                self._last_connected_time = datetime.datetime.now()
-                self._login_fail_count = 0
-
-                if filtered_devices and self._device_sync_pending:
-                    # The box was unreachable at startup: register lights,
-                    # temperature sensors and ventilation aliases (and create
-                    # any missing devices) now that the list is available.
-                    Domoticz.Log("Device list received, syncing devices")
-                    self.create_devices(filtered_devices)
-                    self._device_sync_pending = False
-
-                if filtered_devices is not None:
-                    self.update_devices_status(
-                        utils.filter_states(filtered_devices)
-                    )
-
-                self.update_connection_device(True)
-
+                if not self.local:
+                    self._ensure_web_login()
+                filtered_devices = self.tahoma.get_devices()
             except Exception as e:
-                msg = str(e).lower()
-
-                if "no route to host" in msg:
-                    short = "No route to host"
-                elif "connection refused" in msg:
-                    short = "Connection refused"
-                elif "timed out" in msg:
-                    short = "Connection timed out"
-                else:
-                    short = str(e)
-
-                if self.connected is True or self.connected is None:
+                short = _short_error(e)
+                if self.connected is not False:
                     Domoticz.Error(f"Communication lost: {short}")
-
                 self.connected = False
                 self._last_error = short
                 self.update_connection_device(False)
 
                 self._login_fail_count += 1
-                if self._login_fail_count >= self._max_login_failures:
-                    self._do_reconnect()
+                filtered_devices = self._maybe_reconnect()
+
+            if filtered_devices is not None:
+                try:
+                    self._apply_poll(filtered_devices)
+                except Exception as e:
+                    Domoticz.Error(f"Processing the device list failed: {e!r}")
 
             self.runCounter = interval
-            self.heartbeat = False
 
         return True
+
+    def _apply_poll(self, filtered_devices):
+        """Process a device list from a successful poll or reconnect."""
+        if self.connected is False:
+            Domoticz.Log("Connection restored")
+        self.connected = True
+        self._last_error = ""
+        self._login_fail_count = 0
+
+        if self._device_sync_pending:
+            # The box was unreachable at startup: register lights,
+            # temperature sensors and ventilation aliases (and create
+            # any missing devices) now that the list is available.
+            Domoticz.Log("Device list received, syncing devices")
+            self.create_devices(filtered_devices)
+            self._load_gateway_info()
+            self._device_sync_pending = False
+
+        self.update_devices_status(utils.filter_states(filtered_devices))
+        self.update_connection_device(True)
 
 
     def update_devices_status(self, Updated_devices):
         Domoticz.Debug("updating device status on num datasets: "+str(len(Updated_devices)))
         Domoticz.Debug("updating device status on data: "+str(Updated_devices))
-        num_updates = 0
         for dataset in Updated_devices:
             try:
-                num_updates += self._update_device_status(dataset)
+                self._update_device_status(dataset)
             except Exception as e:
                 # One unexpected state (e.g. a unit that does not exist for
                 # this device) must not stop the other devices from updating,
                 # nor be treated as a lost connection by onHeartbeat.
                 Domoticz.Error("Status update failed for {}: {!r}".format(dataset.get("deviceURL"), e))
 
-        return num_updates
-
     def _update_device_status(self, dataset):
-        """Apply the states of one device; returns 1 when it was processed."""
+        """Apply the states of one device."""
         Domoticz.Debug("checking dataset: "+str(dataset))
 
         if dataset["deviceURL"] not in Devices:
@@ -1074,21 +1033,12 @@ class BasePlugin:
                 self._missing_devices.add(dataset["deviceURL"])
                 Domoticz.Log("Device {} not found in Domoticz (deleted?), ignoring its updates "
                              "until the plugin restarts".format(dataset["deviceURL"]))
-            return 0
+            return
 
         if dataset["deviceURL"].startswith("io://"):
             dev = dataset["deviceURL"]
             deviceClassTrig = dataset.get("deviceClass")
-            level = None
-            status_num = 0
-            nValue = 0
-            sValue = "0"
-
             states = dataset["deviceStates"]
-            if not (dataset["name"] == "DeviceStateChangedEvent" or dataset["name"] == "DeviceState"):
-                Domoticz.Debug("update_devices_status: dataset['name'] != DeviceStateChangedEvent: "+str(dataset["name"])+": breaking out")
-                return 0
-
             lumstatus_l = False
             lumlevel = 0
 
@@ -1199,36 +1149,15 @@ class BasePlugin:
                     Domoticz.Error(
                         "Invalid luminance value for {}: {}".format(dev, lumlevel)
                     )
-                    return 0
+                    return
                 if new_lumlevel != int_lumlevel and new_lumlevel != 120000:
                     Domoticz.Status("Updating device : " + Devices[dev].Units[1].Name)
                     logging.info("Updating device : " + Devices[dev].Units[1].Name)
-                    nValue = 3
-                    sValue = str(lumlevel)
-                    UpdateDevice(dev, 1, nValue, sValue)
-
-            return 1
-        return 0
-
-    def onDeviceAdded(self, DeviceID, Unit):
-        logging.debug("onDeviceAdded called for DeviceID {0} and Unit {1}".format(DeviceID, Unit))
-
-    def onDeviceModified(self, DeviceID, Unit):
-        logging.debug("onDeviceModified called for DeviceID {0} and Unit {1}".format(DeviceID, Unit))
-
-    def onDeviceRemoved(self, DeviceID, Unit):
-        logging.debug("onDeviceRemoved called for DeviceID {0} and Unit {1}".format(DeviceID, Unit))
+                    UpdateDevice(dev, 1, 3, str(lumlevel))
 
     def create_devices(self, filtered_devices):
         logging.debug("create_devices: devices found, domoticz: "+str(len(Devices))+" API: "+str(len(filtered_devices)))
-        created_devices = 0
-
-        logging.debug("New device(s) detected")
         for device in filtered_devices:
-            if type(device) is str:
-                logging.debug("create_device: device in filter_list is of type string, need to convert")
-                device = json.loads(device)
-
             logging.debug("create_devices: check if need to create device: "+device["label"])
 
             url = device["deviceURL"]
@@ -1241,7 +1170,7 @@ class BasePlugin:
             ))
 
             deviceType = 244
-            swtype = None
+            swtype = 13
             subtype2 = 73
             used = 1
             if utils.is_temperature_device(device):
@@ -1259,20 +1188,15 @@ class BasePlugin:
                 # door module rts:GarageDoor4TRTSComponent): push button
                 self._cycle_devices.add(url)
                 swtype = 9
-            elif url.startswith("io://") or url.startswith("rts://"):
-                swtype = 13
-                if ui_class in ("GarageDoor", "Gate"):
-                    # Garage Door and Gate are created as Inverted Door Lock
-                    swtype = 20
-                elif ui_class == "RollerShutter":
-                    swtype = 21
-                elif ui_class == "LightSensor":
-                    deviceType = 246
-                    swtype = 12
-                    subtype2 = 1
-            elif ui_class == "Pod":
-                swtype = 9
-                used = 0
+            elif ui_class in ("GarageDoor", "Gate"):
+                # Garage Door and Gate are created as Inverted Door Lock
+                swtype = 20
+            elif ui_class == "RollerShutter":
+                swtype = 21
+            elif ui_class == "LightSensor":
+                deviceType = 246
+                swtype = 12
+                subtype2 = 1
 
             # unit number -> Domoticz.Unit kwargs; only units not yet present get created
             wanted_units = {}
@@ -1296,7 +1220,6 @@ class BasePlugin:
                 logging.debug("create_devices: Must create new device: " + label)
                 Domoticz.Device(DeviceID=url)
                 existing_units = {}
-                created_devices += 1
             else:
                 existing_units = Devices[url].Units
 
@@ -1312,7 +1235,6 @@ class BasePlugin:
                 Domoticz.Log("New device created: " + label)
 
         logging.debug("create_devices: finished create devices")
-        return len(filtered_devices), created_devices
 
     def _create_my_devices(self):
         return str(Parameters.get("CreateMyDevice", "false")).lower() == "true"
@@ -1373,7 +1295,8 @@ class BasePlugin:
         config_path = os.path.join(os.path.dirname(__file__), "config.txt")
         if not os.path.exists(config_path):
             if log:
-                Domoticz.Status("config.txt not found at " + config_path)
+                Domoticz.Log("No config.txt found, using the default settings "
+                             "(copy config.txt.example to config.txt to change them)")
             return
 
         try:
@@ -1410,13 +1333,6 @@ class BasePlugin:
 
             if log:
                 Domoticz.Log("Config.txt loaded.")
-                # Domoticz.Log(
-                #     f"Domoticz @ {self.domoticz_host}:{self.domoticz_port} | "
-                #     f"Polling intervals Day / Night: {self.dayInterval}s / {self.nightInterval}s | "
-                #     f"Temp: {self.temp_delay}s delay for {self.temp_time}s | "
-                #     f"Sunset and Sunrise refresh time: {self.sun_refresh_time} | "
-                #     f"Sunrise delay: {self.sunriseDelay}m, Sunset delay: {self.sunsetDelay}m"
-                # )
         except Exception as e:
             Domoticz.Error(f"Error in load_config_txt: {str(e)}")
 
@@ -1440,50 +1356,35 @@ class BasePlugin:
         self._last_logged_sunset  = sunset_str
 
 
-global _plugin
 _plugin = BasePlugin()
 
+# Domoticz only calls the callbacks that exist; this plugin opens no
+# Domoticz.Connection, so onConnect/onMessage/onDisconnect are not needed.
+
 def onStart():
-    global _plugin
     _plugin.onStart()
 
 def onStop():
-    global _plugin
     _plugin.onStop()
 
-def onDeviceAdded(DeviceID, Unit):
-    global _plugin
-    _plugin.onDeviceAdded(DeviceID, Unit)
-
-def onDeviceModified(DeviceID, Unit):
-    global _plugin
-    _plugin.onDeviceModified(DeviceID, Unit)
-
-def onDeviceRemoved(DeviceID, Unit):
-    global _plugin
-    _plugin.onDeviceRemoved(DeviceID, Unit)
-
-def onConnect(Connection, Status, Description):
-    global _plugin
-    _plugin.onConnect(Connection, Status, Description)
-
-def onMessage(Connection, Data):
-    global _plugin
-    _plugin.onMessage(Connection, Data)
-
 def onCommand(DeviceId, Unit, Command, Level, Hue):
-    global _plugin
     _plugin.onCommand(DeviceId, Unit, Command, Level, Hue)
 
-def onDisconnect(Connection):
-    global _plugin
-    _plugin.onDisconnect(Connection)
-
 def onHeartbeat():
-    global _plugin
     _plugin.onHeartbeat()
 
 # Generic helper functions
+
+def _short_error(exp):
+    """Short, readable reason for the connection device and the log."""
+    msg = str(exp).lower()
+    if "no route to host" in msg:
+        return "No route to host"
+    if "connection refused" in msg:
+        return "Connection refused"
+    if "timed out" in msg:
+        return "Connection timed out"
+    return str(exp)
 
 def DumpConfigToLog():
     Domoticz.Debug("Parameters count: " + str(len(Parameters)))
@@ -1507,7 +1408,7 @@ def DumpConfigToLog():
 def _mask_secret(Key, Value):
     key = str(Key).lower()
     if key == "gateway" or any(
-        secret in key for secret in ("password", "token", "cookie", "authorization", "pin")
+        secret in key for secret in ("password", "token", "cookie", "authorization", "pin", "username")
     ):
         return "***"
     return Value

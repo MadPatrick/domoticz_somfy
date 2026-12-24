@@ -185,6 +185,10 @@ class BasePlugin:
         self._next_reconnect_at = 0.0
         self._reconnect_backoff = self.RETRY_MIN_SECS
         self._reconnect_error_logged = False
+        # Set when the Somfy account rejected the username/password during a
+        # reconnect: retrying could get the account blocked, so reconnects
+        # stop until the plugin is restarted with new credentials.
+        self._reconnect_stopped = False
 
     def _read_int_parameter(self, field, default, minimum=None, maximum=None):
         raw = Parameters.get(field, "")
@@ -365,7 +369,7 @@ class BasePlugin:
     def _setup_failed(self, exp):
         """Schedule a new startup attempt; only the first failure is an error.
         Wrong credentials are not retried (that could get the account blocked)."""
-        if "Bad credentials" in str(exp):
+        if isinstance(exp, exceptions.BadCredentials):
             Domoticz.Error(f"Startup failed: {exp}")
             self._setup_pending = False
             self.enabled = False
@@ -564,7 +568,7 @@ class BasePlugin:
         local reconnect (so the caller can use it), otherwise None."""
         if self._login_fail_count < self._max_login_failures:
             return None
-        if time.time() < self._next_reconnect_at:
+        if self._reconnect_stopped or time.time() < self._next_reconnect_at:
             return None
         return self._do_reconnect()
 
@@ -590,6 +594,10 @@ class BasePlugin:
                     filtered_devices = self.tahoma.get_devices()
             else:
                 self._ensure_web_login()
+        except exceptions.BadCredentials as e:
+            Domoticz.Error(f"Reconnect stopped: {e}")
+            self._reconnect_stopped = True
+            return None
         except Exception as e:
             message = f"Reconnect failed, next attempt in {self._reconnect_backoff}s: {e}"
             if self._reconnect_error_logged:
@@ -877,6 +885,18 @@ class BasePlugin:
         # Send command
         try:
             try:
+                self.tahoma.send_command(command_data)
+            except exceptions.AuthenticationFailure:
+                # Local mode: the stored token was revoked. Reconnect (which
+                # creates a new token) and retry once instead of waiting for
+                # three failed polls.
+                if not self.local or self._reconnect_stopped:
+                    raise
+                Domoticz.Log("Local API token rejected, reconnecting and retrying command")
+                self.connected = False
+                self._do_reconnect()  # sets connected back to True on success
+                if not self.connected:
+                    raise
                 self.tahoma.send_command(command_data)
             except exceptions.TahomaException:
                 # Web mode: the cloud session can expire before our own expiry
@@ -1543,20 +1563,23 @@ def UpdateTimedOut(Device, status):
 
 
 def UpdateDevice(Device, Unit, nValue, sValue, AlwaysUpdate=False):
-    if Device in Devices:
-        Domoticz.Debug("Updating device " + Devices[Device].Units[Unit].Name +
-                      " with current sValue '" + Devices[Device].Units[Unit].sValue +
-                      "' to '" + sValue + "'")
-        if AlwaysUpdate or (Devices[Device].Units[Unit].nValue != nValue) or (Devices[Device].Units[Unit].sValue != sValue):
+    if Device not in Devices or Unit not in Devices[Device].Units:
+        # e.g. a unit the user deleted in Domoticz
+        Domoticz.Debug("UpdateDevice: no unit {} for {}, skipped".format(Unit, Device))
+        return
+    Domoticz.Debug("Updating device " + Devices[Device].Units[Unit].Name +
+                  " with current sValue '" + Devices[Device].Units[Unit].sValue +
+                  "' to '" + sValue + "'")
+    if AlwaysUpdate or (Devices[Device].Units[Unit].nValue != nValue) or (Devices[Device].Units[Unit].sValue != sValue):
+        try:
+            Devices[Device].Units[Unit].nValue = nValue
+            Devices[Device].Units[Unit].sValue = sValue
             try:
-                Devices[Device].Units[Unit].nValue = nValue
-                Devices[Device].Units[Unit].sValue = sValue
-                try:
-                    Devices[Device].Units[Unit].LastLevel = int(sValue)
-                except (ValueError, TypeError):
-                    pass  # sValue is not numeric (e.g. "open"/"closed"), skip LastLevel
-                Devices[Device].Units[Unit].Update()
-                Domoticz.Debug("Update " + str(nValue) + ":'" + str(sValue) + "' (" + Devices[Device].Units[Unit].Name + ")")
-            except Exception as e:
-                Domoticz.Log("Update of device failed: " + str(Unit) + " - " + str(e))
+                Devices[Device].Units[Unit].LastLevel = int(sValue)
+            except (ValueError, TypeError):
+                pass  # sValue is not numeric (e.g. "open"/"closed"), skip LastLevel
+            Devices[Device].Units[Unit].Update()
+            Domoticz.Debug("Update " + str(nValue) + ":'" + str(sValue) + "' (" + Devices[Device].Units[Unit].Name + ")")
+        except Exception as e:
+            Domoticz.Log("Update of device failed: " + str(Unit) + " - " + str(e))
     return

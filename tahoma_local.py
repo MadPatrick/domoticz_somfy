@@ -73,7 +73,7 @@ class TahomaWebApi:
                 raise exceptions.LoginFailure("Too many connections, must wait")
             elif ("Bad credentials" in strData):
                 utils.debug("login failed: Bad credentials, please update credentials and restart plugin")
-                raise exceptions.LoginFailure("Bad credentials, please update credentials and restart plugin")
+                raise exceptions.BadCredentials()
             else:
                 utils.debug("login failed, unhandled reason: "+strData)
                 raise exceptions.LoginFailure("login failed, unhandled reason: "+strData)
@@ -86,11 +86,22 @@ class TahomaWebApi:
 
         return self.__logged_in
 
+    def _cloud_request(self, method, url, action, **kwargs):
+        """Request to the Somfy cloud; a network error becomes a readable
+        TahomaException instead of a raw requests/urllib3 exception."""
+        try:
+            return getattr(requests, method)(
+                self.base_url_web + url, headers=self.headers_json,
+                cookies=self.cookie, timeout=self.timeout, **kwargs)
+        except requests.exceptions.RequestException as exp:
+            utils.debug(action + " request failed: " + str(exp))
+            raise exceptions.TahomaException("Network error during " + action + ": " + str(exp)) from exp
+
     def generate_token(self, pin):
         url_gen = "/enduser-mobile-web/enduserAPI/config/"+pin+"/local/tokens/generate"
         utils.debug("generate token: requesting a new local API token")
         utils.debug("generate token: cookie present = '" + str(bool(self.cookie)) + "'")
-        response = requests.get(self.base_url_web + url_gen, headers=self.headers_json, cookies=self.cookie, timeout=self.timeout)
+        response = self._cloud_request("get", url_gen, "generate token")
         utils.debug("generate token: response = '" + str(response) + "'")
         
         if response.status_code == 200:
@@ -123,7 +134,7 @@ class TahomaWebApi:
     def activate_token(self, pin, token):
         url_act = "/enduser-mobile-web/enduserAPI/config/"+pin+"/local/tokens"
         data_act = {"label": "Domoticz token", "token": token, "scope": "devmode"}
-        response = requests.post(self.base_url_web + url_act, headers=self.headers_json, json=data_act, cookies=self.cookie, timeout=self.timeout)
+        response = self._cloud_request("post", url_act, "activate token", json=data_act)
         data = utils.response_json(response, "activate token")
         utils.debug("activate_token: response status: " + str(response.status_code))
 
@@ -142,7 +153,7 @@ class TahomaWebApi:
     def get_tokens(self, pin):
         """Metadata (label, uuid, gatewayCreationTime) of the local API tokens."""
         url = "/enduser-mobile-web/enduserAPI/config/" + pin + "/local/tokens/devmode"
-        response = requests.get(self.base_url_web + url, headers=self.headers_json, cookies=self.cookie, timeout=self.timeout)
+        response = self._cloud_request("get", url, "get tokens")
         if response.status_code != 200:
             utils.handle_response(response, "get tokens")
         data = utils.response_json(response, "get tokens")
@@ -150,7 +161,7 @@ class TahomaWebApi:
 
     def delete_token(self, pin, uuid):
         url = "/enduser-mobile-web/enduserAPI/config/" + pin + "/local/tokens/" + str(uuid)
-        response = requests.delete(self.base_url_web + url, headers=self.headers_json, cookies=self.cookie, timeout=self.timeout)
+        response = self._cloud_request("delete", url, "delete token")
         if response.status_code != 200:
             utils.handle_response(response, "delete token")
 

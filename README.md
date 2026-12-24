@@ -37,7 +37,7 @@ When upgrading to version 3.x, it is required to first remove all devices attach
 As of version 4.x the plugin supports local access to the Somfy box for both Tahoma and Connexoon. Additional installation steps mentioned below.
 
 ### Version 5.x
-The current plugin version is **5.5.4**. Version 5.x includes:
+The current plugin version is **5.5.5**. Version 5.x includes:
 
 - **Extended device support**  
   - Full venetian blinds: separate units for up/down and orientation.  
@@ -64,7 +64,7 @@ The current plugin version is **5.5.4**. Version 5.x includes:
 
 - **Configuration via `config.txt`**  
   - Domoticz host/port, refresh intervals, sunrise/sunset delays, TEMP_DELAY/TIME.  
-  - Can reload without restarting Domoticz.
+  - Reloaded once a day (after midnight); restart the plugin (not Domoticz) to apply a change right away.
 
 - **Connection Status device**  
   - Automatically created in Domoticz to show connection state, gateway type, firmware version, and token info.  
@@ -167,14 +167,14 @@ Add the hardware to your Domoticz system and fill in the required fields
 🔧 After saving the configuration, devices are automatically created in **Devices**.
 Devices you add to the Somfy box later are created automatically at the next poll. A device you deleted in Domoticz is not created again until the plugin restarts (Setup > Hardware > Update).
 
-If the box or the Somfy cloud cannot be reached when the plugin starts (for example after a power cut, when the box starts later than Domoticz), the plugin keeps running and retries the connection, first after 1 minute and then with longer intervals up to 15 minutes. Only wrong credentials or a missing Gateway PIN/IP stop the plugin until you change the settings.
+If the box or the Somfy cloud cannot be reached when the plugin starts (for example after a power cut, when the box starts later than Domoticz), the plugin keeps running and retries the connection, first after 1 minute and then with longer intervals up to 15 minutes. Only wrong credentials or a missing Gateway PIN/IP stop the plugin until you change the settings. This also applies later on: when the Somfy account rejects the username/password while the plugin creates a new local token, it stops retrying, so the account is not blocked.
 
 > 💡 A **Somfy Connection Status** device is automatically created. It shows the connection type, gateway model, firmware version, and token info. When the box is unreachable it displays the error reason.
 
 ## 🧾 config.txt (Advanced configuration)
 
 The plugin supports an optional `config.txt` file for advanced configuration.  
-This allows you to change settings **without restarting Domoticz**. Without a `config.txt` the defaults from the table below are used.
+You can change these settings without restarting Domoticz: they are applied after the next daily reload, or right away when you restart the plugin (Setup > Hardware > Update). Without a `config.txt` the defaults from the table below are used.
 
 📁 **Location:**
 ```
@@ -194,6 +194,10 @@ cp config.txt.example config.txt
 > cp ~/somfy-config.txt config.txt
 > ```
 > If you never changed it, `git pull` removes it and the plugin uses the same values as defaults.
+
+🌅 **Sunrise and sunset**
+
+The plugin reads sunrise and sunset from the Domoticz API at `DOMOTICZ_HOST:DOMOTICZ_PORT`. Add that address (usually `127.0.0.1`) to **Trusted Networks** (Setup > Settings), otherwise Domoticz asks for a login, and the plugin uses 06:00 / 22:00 and logs an error.
 
 🔄 **Reloading config.txt**
 

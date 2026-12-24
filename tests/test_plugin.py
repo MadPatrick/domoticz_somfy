@@ -26,6 +26,15 @@ class FakeRequestException(Exception):
 
 
 fake_requests = types.ModuleType("requests")
+class FakeReadTimeout(FakeRequestException):
+    pass
+
+
+class FakeConnectionOnly(Exception):
+    """Stands in for requests' ConnectionError when a test needs it to
+    differ from the general RequestException."""
+
+
 fake_requests.exceptions = types.SimpleNamespace(
     ConnectionError=FakeRequestException,
     RequestException=FakeRequestException,
@@ -773,8 +782,7 @@ class PluginTests(unittest.TestCase):
         instance = plugin.BasePlugin()
         instance.load_config_txt = mock.Mock()
         web = types.SimpleNamespace(logged_in=False)
-        web.tahoma_login = mock.Mock(side_effect=exceptions.LoginFailure(
-            "Bad credentials, please update credentials and restart plugin"))
+        web.tahoma_login = mock.Mock(side_effect=exceptions.BadCredentials())
 
         with mock.patch.object(plugin, "Parameters", self._web_start_parameters(), create=True), \
                 mock.patch.object(plugin.tahoma, "Tahoma", return_value=web):
@@ -866,6 +874,74 @@ class PluginTests(unittest.TestCase):
             with self.assertRaises(exceptions.TooManyRetries):
                 client.get_devices()
         self.assertEqual([mock.call(2), mock.call(4)], sleep.call_args_list)
+
+    def test_web_get_devices_does_not_retry_a_read_timeout(self):
+        import exceptions
+
+        client = tahoma.Tahoma()
+        client.cookie = "session=1"
+        get = mock.Mock(side_effect=FakeReadTimeout("read timed out"))
+        with mock.patch.object(tahoma.requests, "get", get, create=True), \
+                mock.patch.object(tahoma.requests.exceptions, "ConnectionError", FakeConnectionOnly), \
+                mock.patch.object(tahoma.time, "sleep") as sleep:
+            with self.assertRaises(exceptions.TahomaException):
+                client.get_devices()
+        self.assertEqual(1, get.call_count)
+        sleep.assert_not_called()
+
+    def test_bad_credentials_stop_the_reconnect(self):
+        import exceptions
+
+        instance = plugin.BasePlugin()
+        instance.local = True
+        instance._login_fail_count = 3
+        client = FakeLocalClient()
+        client.get_devices = mock.Mock(side_effect=exceptions.AuthenticationFailure("get devices"))
+        instance.tahoma = client
+        instance._refresh_local_token = mock.Mock(side_effect=exceptions.BadCredentials())
+
+        with mock.patch.object(plugin, "getConfigItem", return_value="stored-token"), mock.patch.object(
+            plugin, "Parameters", {"Gateway": "1234-5678-9012", "ResetToken": "false"}, create=True
+        ), mock.patch.object(plugin.Domoticz, "Error") as error_log:
+            instance._maybe_reconnect()
+            instance._next_reconnect_at = 0.0
+            instance._maybe_reconnect()
+
+        self.assertEqual(1, instance._refresh_local_token.call_count)
+        self.assertTrue(instance._reconnect_stopped)
+        self.assertEqual(1, len([c for c in error_log.call_args_list if "Reconnect stopped" in c.args[0]]))
+
+    def test_local_command_with_revoked_token_reconnects_and_retries(self):
+        import exceptions
+
+        instance = plugin.BasePlugin()
+        instance.devices_ready = True
+        instance.local = True
+        instance.connected = True
+        client = FakeLocalClient()
+        client.send_command = mock.Mock(side_effect=[exceptions.AuthenticationFailure("send command"), {}])
+        instance.tahoma = client
+        instance._do_reconnect = mock.Mock(side_effect=lambda: setattr(instance, "connected", True))
+        devices = {"io://screen": FakeDevice(FakeUnit("Screen"))}
+
+        with mock.patch.object(plugin, "Devices", devices, create=True):
+            self.assertTrue(instance._dispatch_command("io://screen", 1, "Open", 0, 0, None))
+        self.assertEqual(2, client.send_command.call_count)
+        instance._do_reconnect.assert_called_once()
+
+    def test_update_device_skips_a_missing_unit(self):
+        devices = {"io://light": FakeDevice()}
+        with mock.patch.object(plugin, "Devices", devices, create=True):
+            plugin.UpdateDevice("io://light", 1, 1, "On")  # must not raise
+
+    def test_token_call_network_error_is_a_tahoma_exception(self):
+        import exceptions
+
+        box = tahoma_local.SomfyBox("1234-5678-9012")
+        with mock.patch.object(tahoma_local.requests, "get", side_effect=FakeRequestException("refused"), create=True):
+            with self.assertRaises(exceptions.TahomaException) as ctx:
+                box.generate_token("1234-5678-9012")
+        self.assertIn("generate token", str(ctx.exception))
 
     def test_device_added_to_the_box_is_created_while_running(self):
         instance = plugin.BasePlugin()

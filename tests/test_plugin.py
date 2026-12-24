@@ -60,6 +60,7 @@ class FakeUnit:
         self.sValue = svalue
         self.LastLevel = 0
         self.SignalLevel = 12
+        self.BatteryLevel = 255
         self.Description = ""
         self.update_count = 0
 
@@ -681,6 +682,72 @@ class PluginTests(unittest.TestCase):
         # The second, identical event does not write again
         self.assertEqual(1, position.update_count)
         self.assertEqual("0", position.sValue)
+
+    def test_battery_values_are_mapped_to_battery_level(self):
+        import utils
+
+        self.assertEqual(80, utils.battery_to_level(80))
+        self.assertEqual(80, utils.battery_to_level("80%"))
+        self.assertEqual(100, utils.battery_to_level(130.0))
+        self.assertEqual(100, utils.battery_to_level("full"))
+        self.assertEqual(75, utils.battery_to_level("normal"))
+        self.assertEqual(25, utils.battery_to_level("Low"))
+        self.assertEqual(10, utils.battery_to_level("verylow"))
+        self.assertEqual(5, utils.battery_to_level("critical"))
+        self.assertIsNone(utils.battery_to_level("unknown"))
+        self.assertIsNone(utils.battery_to_level(None))
+
+    def _battery_update(self, states):
+        instance = plugin.BasePlugin()
+        instance.local = True
+        position = FakeUnit("Shutter", nvalue=0, svalue="0")
+        lowspeed = FakeUnit("Shutter low speed", nvalue=0, svalue="0")
+        device_id = "io://shutter"
+        devices = {device_id: FakeDevice(position, lowspeed)}
+        update = [{
+            "deviceURL": device_id,
+            "deviceClass": "RollerShutter",
+            "name": "DeviceState",
+            "deviceStates": states,
+        }]
+        with mock.patch.object(plugin, "Devices", devices, create=True):
+            instance.update_devices_status(update)
+            instance.update_devices_status(update)
+        return position, lowspeed
+
+    def test_battery_state_sets_battery_level_on_all_units(self):
+        position, lowspeed = self._battery_update(
+            [{"name": "core:BatteryState", "value": "low"}])
+
+        self.assertEqual(25, position.BatteryLevel)
+        self.assertEqual(25, lowspeed.BatteryLevel)
+        # The second, identical poll does not write again
+        self.assertEqual(1, position.update_count)
+        self.assertEqual("0", position.sValue)
+
+    def test_battery_percentage_wins_over_discrete_state(self):
+        position, _ = self._battery_update([
+            {"name": "core:BatteryState", "value": "normal"},
+            {"name": "core:BatteryLevelState", "value": 62},
+        ])
+
+        self.assertEqual(62, position.BatteryLevel)
+
+    def test_battery_states_pass_the_state_filter(self):
+        import utils
+
+        data = [{
+            "deviceURL": "io://shutter",
+            "definition": {"uiClass": "RollerShutter"},
+            "states": [
+                {"name": "core:BatteryLevelState", "value": 90},
+                {"name": "core:BatteryDiscreteLevelState", "value": "good"},
+                {"name": "core:NameState", "value": "Shutter"},
+            ],
+        }]
+
+        names = [s["name"] for s in utils.filter_states(data)[0]["deviceStates"]]
+        self.assertEqual(["core:BatteryLevelState", "core:BatteryDiscreteLevelState"], names)
 
     def test_signal_line_keeps_the_users_description(self):
         import utils

@@ -7,16 +7,17 @@
 #
 ###################################################################################
 """
-<plugin key="tahomaIO" name="Somfy Tahoma or Connexoon plugin" author="MadPatrick" version="5.5.5" externallink="https://github.com/MadPatrick/domoticz_somfy">
+<plugin key="tahomaIO" name="Somfy Tahoma or Connexoon plugin" author="MadPatrick" version="5.5.6" externallink="https://github.com/MadPatrick/domoticz_somfy">
     <description>
         <h2>Somfy TaHoma / Connexoon</h2>
-        <p><strong>Version:</strong> 5.5.5</p>
+        <p><strong>Version:</strong> 5.5.6</p>
         <p>Connects Domoticz to a Somfy TaHoma or Connexoon gateway through the local API or legacy web API.</p>
         <h3>Features</h3>
         <ul>
             <li>Controls roller shutters, screens, awnings, pergolas, windows, garage doors and gates.</li>
             <li>Supports Venetian blind position and slat orientation controls.</li>
             <li>Supports luminance sensors and RTS devices.</li>
+            <li>Shows the battery level of battery-powered io devices.</li>
             <li>Provides local IP, local PIN and web connection modes with automatic token management.</li>
             <li>Creates a connection-status device and automatically reconnects after communication failures.</li>
             <li>Uses separate day, night and temporary polling intervals with sunrise and sunset awareness.</li>
@@ -1089,6 +1090,7 @@ class BasePlugin:
             states = dataset["deviceStates"]
             lumstatus_l = False
             lumlevel = 0
+            battery = {}
 
             # A partially-open device reports OpenClosedState "open" next to
             # its real position; the binary state must not overwrite it (an
@@ -1140,6 +1142,9 @@ class BasePlugin:
                 elif state["name"] == "core:StatusState":
                     UpdateTimedOut(dev, state["value"])
 
+                elif state["name"] in utils.BATTERY_STATES:
+                    battery[state["name"]] = state["value"]
+
                 elif state["name"] in (
                     "core:OpenClosedState",
                     "core:OpenClosedPedestrianState",
@@ -1184,6 +1189,13 @@ class BasePlugin:
                         # only ever write it to unit 1.
                         if status_num == 1 and 4 in Devices[dev].Units:
                             UpdateDevice(dev, 4, nValue, sValue)
+
+            if battery:
+                # Several battery states can arrive together: the percentage wins
+                for name in utils.BATTERY_STATES:
+                    if name in battery and utils.battery_to_level(battery[name]) is not None:
+                        UpdateBatteryLevel(dev, battery[name])
+                        break
 
             if lumstatus_l:
                 try:
@@ -1513,6 +1525,23 @@ def UpdateSignalLevel(Device, rssi):
             Domoticz.Debug("Signal level {} -> {} ({})".format(rssi, level, unit.Name))
         except Exception as e:
             Domoticz.Log("Signal level update failed: " + unit.Name + " - " + str(e))
+
+
+def UpdateBatteryLevel(Device, value):
+    """Show the battery state of a battery-powered io device as BatteryLevel
+    (0-100) on every unit of the device. Only writes on change."""
+    level = utils.battery_to_level(value)
+    if level is None or Device not in Devices:
+        return
+    for unit in Devices[Device].Units.values():
+        if unit.BatteryLevel == level:
+            continue
+        unit.BatteryLevel = level
+        try:
+            unit.Update()
+            Domoticz.Debug("Battery level {} -> {} ({})".format(value, level, unit.Name))
+        except Exception as e:
+            Domoticz.Log("Battery level update failed: " + unit.Name + " - " + str(e))
 
 
 def UpdateTimedOut(Device, status):

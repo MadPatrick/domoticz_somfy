@@ -37,7 +37,7 @@ When upgrading to version 3.x, it is required to first remove all devices attach
 As of version 4.x the plugin supports local access to the Somfy box for both Tahoma and Connexoon. Additional installation steps mentioned below.
 
 ### Version 5.x
-The current plugin version is **5.5.4**. Version 5.x includes:
+The current plugin version is **5.5.5**. Version 5.x includes:
 
 - **Extended device support**  
   - Full venetian blinds: separate units for up/down and orientation.  
@@ -48,6 +48,7 @@ The current plugin version is **5.5.4**. Version 5.x includes:
   - Garage door drive lights (On/Off) and io temperature sensors supported.
   - io signal strength shown on the existing device (no extra devices): as signal level 0-10 in the Devices list and as the real value ("Signal: 82%") in the device description.
   - Devices the box reports as unavailable are marked as timed out (red) in Domoticz.
+  - Battery level of battery-powered io devices (e.g. battery roller shutters) shown on the existing device as the Domoticz battery level.
 
 - **Day/Night polling**  
   - Separate intervals for day and night, configurable via `config.txt` (`DAY_INTERVAL` / `NIGHT_INTERVAL`).  

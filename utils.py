@@ -13,8 +13,47 @@ stateSet = {
     "core:OnOffState",
     "core:TemperatureState",
     "core:RSSILevelState",
-    "core:StatusState"
+    "core:StatusState",
+    "core:BatteryLevelState",
+    "core:BatteryState",
+    "core:BatteryDiscreteLevelState",
 }
+
+# Battery states, most precise first: io devices on battery (e.g. battery
+# roller shutters, issue #126) report a percentage and/or a discrete level.
+BATTERY_STATES = (
+    "core:BatteryLevelState",
+    "core:BatteryState",
+    "core:BatteryDiscreteLevelState",
+)
+
+# Discrete battery values (core:BatteryState / core:BatteryDiscreteLevelState)
+# mapped to a Domoticz BatteryLevel percentage.
+_BATTERY_DISCRETE_LEVELS = {
+    "full": 100,
+    "good": 100,
+    "normal": 75,
+    "medium": 50,
+    "low": 25,
+    "verylow": 10,
+    "critical": 5,
+}
+
+
+def battery_to_level(value):
+    """Map a battery state value to a Domoticz BatteryLevel (0-100), or None
+    when it is not recognised. Accepts 80, 80.0, "80" and "80%" as well as
+    the discrete values full/normal/medium/low/verylow/good/critical."""
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _BATTERY_DISCRETE_LEVELS:
+            return _BATTERY_DISCRETE_LEVELS[text]
+        value = text.rstrip("%").strip()
+    try:
+        level = float(value)
+    except (ValueError, TypeError):
+        return None
+    return int(round(max(0.0, min(level, 100.0))))
 
 SIGNAL_PREFIX = "Signal: "
 # Prefixes of earlier versions, replaced by the current line

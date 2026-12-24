@@ -21,6 +21,13 @@ class LoginFailure(TahomaException):
         super().__init__(self.message)
 
 
+class BadCredentials(LoginFailure):
+    """Somfy account rejected the username/password. Not retried: repeated
+    attempts can get the account blocked."""
+    def __init__(self):
+        super().__init__("Bad credentials, please update credentials and restart plugin")
+
+
 class AuthenticationFailure(TahomaException):
     """401 Unauthorized – token or credentials rejected by the local API."""
     def __init__(self, action=""):

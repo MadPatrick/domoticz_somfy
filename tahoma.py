@@ -88,7 +88,7 @@ class Tahoma:
                 raise exceptions.LoginFailure("Too many connections, must wait")
             elif "Bad credentials" in strData:
                 utils.debug("login failed: Bad credentials, please update credentials and restart plugin")
-                raise exceptions.LoginFailure("Bad credentials, please update credentials and restart plugin")
+                raise exceptions.BadCredentials()
             else:
                 utils.debug("login failed, unhandled reason: " + strData)
                 raise exceptions.LoginFailure("login failed, unhandled reason: " + strData)
@@ -117,11 +117,18 @@ class Tahoma:
         for i in range(1, attempts + 1):
             try:
                 response = requests.get(url, headers=Headers, timeout=self.timeout)
-            except requests.exceptions.RequestException as exp:
-                utils.debug("get_devices RequestException: " + str(exp))
+            except requests.exceptions.ConnectionError as exp:
+                # No connection (incl. connect timeout): worth a retry
+                utils.debug("get_devices ConnectionError: " + str(exp))
                 if i < attempts:
                     time.sleep(2 * i)
                 continue
+            except requests.exceptions.RequestException as exp:
+                # E.g. a read timeout: the cloud is reachable but slow. A retry
+                # would block the Domoticz thread another 10 s; the next poll
+                # (and the reconnect logic) tries again instead.
+                utils.debug("get_devices RequestException: " + str(exp))
+                raise exceptions.TahomaException("Failed to get devices: " + str(exp)) from exp
             utils.debug(
                 "get device response: url '" + str(response.url) +
                 "' response headers: '" + str(utils.masked_headers(response.headers)) + "'"
